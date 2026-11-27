@@ -70,6 +70,10 @@ translator:
       - common.yaml:/translator/preedit_7890_as_tone
       - common.yaml:/translator/preedit_show_tone
 
+pinyin_sentence:
+  # 提交非首选整句时，记录纠正片段并调整后续候选排序。
+  candidate_learning: true
+
 key_binder:
   import_preset: default
   bindings:

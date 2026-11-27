@@ -1,5 +1,6 @@
 local reader = require("tiger_sentence_ngram").new()
 local supplement = require("sentence_supplement")
+local learning = require("sentence_learning")
 
 local M = {}
 local default_algebra = {
@@ -259,10 +260,14 @@ local function score_edge(state, edge, resources)
     return score, match_state, reward, a, b, c, d, count
 end
 
-local function decode(input, resources, history, track_prefixes, cached)
+local function decode(input, resources, history, track_prefixes, cached, live_learning)
     local root, model = resources.dictionary, resources.model
+    local learning_index = live_learning and live_learning.store.index
+    local learning_raw = learning_index and #learning_index.codes > 0 and input:lower()
+    local track_paths = track_prefixes or live_learning
     local stable = -1
-    if cached and cached.history == history and cached.track_prefixes == track_prefixes then
+    if cached and cached.history == history and cached.track_prefixes == track_prefixes
+        and cached.learning_index == learning_index then
         local shared = 0
         local limit = math.min(#input, #cached.input)
         while shared < limit and input:byte(shared + 1) == cached.input:byte(shared + 1) do
@@ -326,6 +331,12 @@ local function decode(input, resources, history, track_prefixes, cached)
                     for _, edge in ipairs(edges) do
                         local score, match_state, reward, a, b, c, d, count = score_edge(state, edge, resources)
                         local text = state.text .. edge.text
+                        local learned = 0
+                        if learning_raw then
+                            learned = learning.reward(learning_index, live_learning.mode, learning_raw,
+                                text, edge.last, state, true)
+                            score = score + learned - (state.learning_score or 0)
+                        end
                         local next_states = states[edge.last] or {}
                         states[edge.last] = next_states
                         local previous = next_states[text]
@@ -335,7 +346,8 @@ local function decode(input, resources, history, track_prefixes, cached)
                                 next_states[text] = {
                                     text = text, preedit = preedit, score = score, a = a, b = b, c = c, d = d, count = count,
                                     match_state = match_state, reward = reward,
-                                    last = edge.last, previous = track_prefixes and state or nil,
+                                    raw_length = edge.last, text_length = #text,
+                                    previous = track_paths and state or nil, learning_score = learned,
                                     abbreviated = state.abbreviated or edge.abbreviated,
                                 }
                             end
@@ -349,8 +361,8 @@ local function decode(input, resources, history, track_prefixes, cached)
         local ranked = {}
         for i, state in ipairs(candidates) do
             ranked[i] = {
-                text = state.text, preedit = state.preedit, last = state.last, previous = state.previous,
-                reward = state.reward,
+                text = state.text, preedit = state.preedit, path = state, previous = state.previous,
+                reward = state.reward, learning_score = state.learning_score,
                 score = state.score + model.step(state.a, state.b, state.c, state.d, state.count, reader.EOS),
             }
         end
@@ -358,7 +370,7 @@ local function decode(input, resources, history, track_prefixes, cached)
         candidates = ranked
     end
     local snapshot = {
-        input = input, history = history, track_prefixes = track_prefixes,
+        input = input, history = history, track_prefixes = track_prefixes, learning_index = learning_index,
         beams = beams, candidates = candidates, consumed = consumed,
     }
     return candidates, consumed, snapshot
@@ -371,6 +383,7 @@ local function early_prefix(input, candidates, consumed, previous_evidence)
     -- Require agreement on both the emitted text and the consumed input boundary.
     local best_model_score = -math.huge
     for _, candidate in ipairs(candidates) do
+        if (candidate.learning_score or 0) > 0 then return end
         best_model_score = math.max(best_model_score, candidate.score - candidate.reward)
     end
     local total, prefix_mass = 0, {}
@@ -378,8 +391,8 @@ local function early_prefix(input, candidates, consumed, previous_evidence)
         local mass = math.exp(candidate.score - candidate.reward - best_model_score)
         total = total + mass
         local prefix = candidate.previous
-        while prefix and prefix.last do
-            local key = prefix.last .. ":" .. prefix.text
+        while prefix and prefix.raw_length do
+            local key = prefix.raw_length .. ":" .. prefix.text
             prefix_mass[key] = (prefix_mass[key] or 0) + mass
             prefix = prefix.previous
         end
@@ -399,14 +412,14 @@ local function early_prefix(input, candidates, consumed, previous_evidence)
         end
     end
     local prefix = best.previous
-    while prefix and prefix.last do
+    while prefix and prefix.raw_length do
         local _, char_count = prefix.text:gsub(utf8_char, "")
-        local key = prefix.last .. ":" .. prefix.text
+        local key = prefix.raw_length .. ":" .. prefix.text
         local current, previous = evidence[key], previous_evidence[key]
         -- A completion can confirm an older prefix, provided its suffix has
         -- at least one fully typed syllable and the prefix had exact evidence.
         if current and previous and current.exact and not prefix.abbreviated and char_count >= 2
-            and prefix.last < consumed and #input - prefix.last >= early_retained_keys
+            and prefix.raw_length < consumed and #input - prefix.raw_length >= early_retained_keys
             and (current.count >= 3 or (current.strong and previous.strong)) then
             return prefix, evidence
         end
@@ -471,6 +484,7 @@ local function complete_tail(input, consumed, snapshot, resources)
                     if not previous or score > previous.score or (score == previous.score and preedit < previous.preedit) then
                         best[text] = {
                             text = text, preedit = preedit, score = score, reward = reward,
+                            learning_score = state.learning_score,
                             previous = snapshot.track_prefixes and state or nil,
                         }
                     end
@@ -486,6 +500,42 @@ local function complete_tail(input, consumed, snapshot, resources)
 end
 
 local resources_by_spelling, lexicons_by_directory = {}, {}
+
+local function learn_submission(env, ctx)
+    local menu = env.learning_menu
+    env.learning_menu = nil
+    if not menu or menu.input ~= ctx.input or ctx:get_option("ascii_mode") then return end
+
+    local candidate = ctx:get_selected_candidate()
+    if not candidate or candidate.type ~= "pinyin_sentence" or candidate.start ~= 0
+        or candidate._end ~= #menu.input or ctx:get_commit_text() ~= candidate.text then return end
+
+    local candidates = menu.candidates
+    local first = candidates[1]
+    if first.text == candidate.text then return end
+    local live = env.learning
+    local function with_path(entry)
+        return { text = entry.text, score = entry.score, learning_score = entry.learning_score,
+            path = entry.path or entry }
+    end
+    for i = 2, math.min(homophone_limit, #candidates) do
+        local entry = candidates[i]
+        if entry.text == candidate.text then
+            local before, selected = with_path(first), with_path(entry)
+            local index = live.store.index
+            local events = learning.selection_events(menu.input, before, selected, 0, live.mode, index,
+                function(phrase) return (env.resources.supplement.known or {})[phrase] == true end)
+            learning.plan_levels(index, events, menu.input, before, selected)
+            if learning.confirm(live.store, events) then
+                env.decode_cache = nil
+                env.early_input, env.early_evidence, env.early_result = nil, nil, nil
+            elseif live.store.error then
+                log.warning("pinyin_sentence: " .. live.store.error)
+            end
+            return
+        end
+    end
+end
 
 function M.init(env)
     local user_dir = rime_api.get_user_data_dir()
@@ -503,8 +553,9 @@ function M.init(env)
     local finals = config:get_string("speller/finals") or ""
     local neutral_tone_aliases = config:get_bool("pinyin_sentence/neutral_tone_aliases")
     local directory_key = user_dir .. "\0" .. shared_dir
-    local key = table.concat({directory_key, delimiters, finals, neutral_tone_aliases and "1" or "0",
+    local spelling = table.concat({delimiters, finals, neutral_tone_aliases and "1" or "0",
         table.concat(rules, "\0")}, "\0")
+    local key = directory_key .. "\0" .. spelling
     local resources = resources_by_spelling[key]
     if not resources then
         local lexicon = lexicons_by_directory[directory_key]
@@ -542,9 +593,24 @@ function M.init(env)
     env.resources = resources
     local formats = config:get_list("translator/preedit_format")
     if formats then env.preedit_formatter = Projection(formats) end
-    env.clear_decode = env.engine.context.update_notifier:connect(function(context)
+    local context = env.engine.context
+    if config:get_bool("pinyin_sentence/candidate_learning") ~= false and context.commit_notifier then
+        local schema_id = env.engine.schema.schema_id or "pinyin"
+        local name = "pinyin-learning-" .. schema_id:gsub("[^%w_-]", function(c)
+            return string.format("%%%02X", c:byte())
+        end)
+        local store = learning.open(name)
+        if store.db then
+            env.learning = { store = store, mode = "拼音整句|规则版本=" .. learning.hash(spelling) }
+            env.commit_connection = context.commit_notifier:connect(function(ctx) learn_submission(env, ctx) end)
+        else
+            log.warning("pinyin_sentence: " .. store.error)
+        end
+    end
+    env.clear_decode = context.update_notifier:connect(function(context)
         if context.input == "" then
             env.decode_cache = nil
+            env.learning_menu = nil
             env.early_input, env.early_evidence, env.early_result = nil, nil, nil
         end
     end)
@@ -552,6 +618,7 @@ end
 
 function M.fini(env)
     if env.clear_decode then env.clear_decode:disconnect() end
+    if env.commit_connection then env.commit_connection:disconnect() end
 end
 
 function M.func(input, segment, env)
@@ -562,7 +629,7 @@ function M.func(input, segment, env)
     local whole_input = context and segment.start == 0 and context.input == input
     local history = segment.start == 0 and context and context:get_property(history_property)
     local track_prefixes = whole_input and resources.model and context:get_option(early_commit_option)
-    local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env.decode_cache)
+    local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env.decode_cache, env.learning)
     env.decode_cache = snapshot
     local exact_consumed = consumed
     if consumed < #input then
@@ -574,6 +641,8 @@ function M.func(input, segment, env)
         end
     end
     if whole_input then
+        env.learning_menu = env.learning and exact_consumed == #input and #candidates > 1
+            and { input = input, candidates = candidates } or nil
         if track_prefixes then
             if input ~= env.early_input then
                 local previous = env.early_input and input:sub(1, #env.early_input) == env.early_input
@@ -588,7 +657,7 @@ function M.func(input, segment, env)
             env.early_input, env.early_evidence, env.early_result = nil, nil, nil
         end
         local prefix = env.early_result
-        context:set_property(proposal_property, prefix and (input .. "\t" .. prefix.last .. "\t" .. prefix.text) or "")
+        context:set_property(proposal_property, prefix and (input .. "\t" .. prefix.raw_length .. "\t" .. prefix.text) or "")
     end
     local completions
     if resources.prefixes[input] and (#input == 1 or #candidates == 0) then

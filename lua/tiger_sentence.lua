@@ -5,7 +5,7 @@
 local BOS = "\2"
 local EOS = "\3"
 local ISOLATION_CACHE_ENTRIES = 8192
-local learning = require("tiger_sentence_learning")
+local learning = require("sentence_learning")
 local learning_index, learning_mode, learning_affected = nil, "", false
 local learning_submit -- defined with the host submission adapter below
 

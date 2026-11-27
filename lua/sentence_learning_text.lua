@@ -1,6 +1,6 @@
 -- Canonical, editable UTF-8 learning journal. No legacy database import.
 local M = {}
-M.header = '# 虎整句自学习记录（每条学习行代表一次人工纠正；等级上限10）\n' ..
+M.header = '# 整句自学习记录（每条学习行代表一次人工纠正；等级上限10）\n' ..
     '# 操作\t时间(UTC)\t片段\t编码\t前文\t本次升级\t模式\t记录编号\t撤销目标\n'
 M.limit = 16 * 1024 * 1024
 local function escape(s)

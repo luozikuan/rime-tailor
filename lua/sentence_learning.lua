@@ -355,7 +355,7 @@ function M.early_commit_contribution(score)
     return math.min(0.75, math.max(0, score or 0) * M.early_commit_maturity(score) * 0.075)
 end
 
-function M.reward(index, mode, raw, text, finish, previous)
+function M.reward(index, mode, raw, text, finish, previous, exact_only)
     local best, potential, start = previous.learning_score or 0, 0, previous
     local early_bonus = previous.learning_early_commit_bonus or 0
     if not index or #index.codes == 0 or mode == "" then return best, potential, early_bonus end
@@ -363,16 +363,17 @@ function M.reward(index, mode, raw, text, finish, previous)
         local t, r = start and start.text_length or 0, start and start.raw_length or 0
         local fragment = text:sub(t + 1)
         if character_count(fragment) > 16 then break end
-        local code, ctx = raw:sub(r + 1, finish), path_context(start, text, t)
-        local reward = M.score(index, mode, code, fragment, ctx)
-        local candidate = (start and start.learning_score or 0) + reward
-        local candidate_bonus = math.max(previous.learning_early_commit_bonus or 0,
-            M.early_commit_contribution(reward > 0 and M.confidence_score(index, mode, code, fragment, ctx) or 0))
-        if candidate > best or (candidate == best and candidate_bonus > early_bonus) then
-            best = candidate
+        local code = raw:sub(r + 1, finish)
+        if not exact_only or not index.partitions or index.partitions[code] then
+            local ctx = path_context(start, text, t)
+            local reward = M.score(index, mode, code, fragment, ctx)
+            best = math.max(best, (start and start.learning_score or 0) + reward)
+            if not exact_only then
+                local confidence = reward > 0 and M.confidence_score(index, mode, code, fragment, ctx) or 0
+                early_bonus = math.max(early_bonus, M.early_commit_contribution(confidence))
+                potential = math.max(potential, M.prefix_score(index, mode, code, fragment, ctx))
+            end
         end
-        early_bonus = math.max(early_bonus, candidate_bonus)
-        potential = math.max(potential, M.prefix_score(index, mode, code, fragment, ctx))
         if not start or r == 0 then break end
         start = start.previous
     end
@@ -608,7 +609,7 @@ function M.selection_events(raw, before, selected, floor, mode, index, supplemen
     return result
 end
 
-local text_store = require("tiger_sentence_learning_text")
+local text_store = require("sentence_learning_text")
 local stores = {}
 -- Injectable storage boundary for isolated tests. Production is the readable
 -- file plus an exclusive process lock, not an opaque event database.
