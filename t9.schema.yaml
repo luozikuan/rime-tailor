@@ -2,6 +2,8 @@
 # encoding: utf-8
 
 __include: pinyin.schema:/
+__patch:
+  translator/dictionary: null
 
 schema:
   schema_id: t9
@@ -14,12 +16,7 @@ schema:
     拼音九键 for 元书输入法
 
 t9:
-  # 是否显示 rime 中原始的预编辑文本，默认为 true
-  # true: 对 preedit 不做处理，显示 rime 返回的原始 preedit 值。
-  #       如果想通过 lua 自己调整 preedit 的显示，可以设置为 true。
-  # false: 根据候选字 comment 显示转换后的 preedit 内容。
-  #        注意：请务必保证候选字 comment 有效且正确，否则可能导致预编辑文本显示异常。
-  isDisplayOriginalPreedit: false
+  isDisplayOriginalPreedit: true
 
 engine:
   processors:
@@ -33,17 +30,10 @@ engine:
     - navigator
     - express_editor
   filters:
-    - "simplifier@personal"
     - uniquifier
 
 translator:
-  prism: t9
-  spelling_hints: 100
-  always_show_comments: true   # Rime 默认在 preedit 等于 comment 时取消显示 comment，这里强制一直显示，供 t9.
-  preedit_format:
-    __patch:
-      - pinyin.schema:/preedit_format_全拼
-      - common.yaml:/translator/preedit_show_tone
+  preedit_format: []
 
 # 自定义短语：custom_phrase_t9.txt
 # ⚠️ 编码要用数字
@@ -72,27 +62,22 @@ key_binder:
 speller:
   alphabet: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA987654321
   initials: zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA987654321
+  finals: ""
   algebra:
-    __include: common.yaml:/algebra/wanxiang_tone_to_1234
-    __append:
-      - xform/^r5$/er5/
-      # 省略韻母和聲調
-      - abbrev/^([a-z]).+$/$1/
-      - abbrev/^([zcs]h).+$/$1/
-      # 省略韻母
-      - abbrev/^([a-z])(.+)([0-5])$/$1$3/
-      - abbrev/^([zcs]h)(.+)([0-5])$/$1$3/
-      - derive/^([nl])ve/$1ue/
-      - derive/^([jqxy])u/$1v/
-      # 禁用聲調
-      - xform/^([a-z]+)[0-5]$/$1/
-      - 'erase/^.*5$/'
-      # ### 九宫格数字映射
-      - derive/[abc]/2/
-      - derive/[def]/3/
-      - derive/[hgi]/4/
-      - derive/[jkl]/5/
-      - derive/[omn]/6/
-      - derive/[pqrs]/7/
-      - derive/[tuv]/8/
-      - derive/[wxyz]/9/
+    - xform/^r5$/er5/
+    # 省略韻母和聲調
+    - abbrev/^([a-z]).+$/$1/
+    - abbrev/^([zcs]h).+$/$1/
+    # 省略韻母
+    - abbrev/^([a-z])(.+)([0-5])$/$1$3/
+    - abbrev/^([zcs]h)(.+)([0-5])$/$1$3/
+    - derive/^([nl])ve/$1ue/
+    - derive/^([jqxy])u/$1v/
+    # 禁用聲調
+    - xform/^([a-z]+)[0-5]$/$1/
+    - 'erase/^.*5$/'
+    # 九宫格数字映射
+    - xlit/abcdefghijklmnopqrstuvwxyz/22233344455566677778889999/
+
+pinyin_sentence:
+  neutral_tone_aliases: true

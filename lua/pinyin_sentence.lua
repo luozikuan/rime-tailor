@@ -1,0 +1,681 @@
+local reader = require("tiger_sentence_ngram").new()
+local supplement = require("sentence_supplement")
+
+local M = {}
+local default_algebra = {
+    "derive/^([nl])ve/$1ue/", "derive/^([jqxy])u/$1v/",
+    "derive/^([a-z]+)[0-5]$/$1/", "erase/^.*[05]$/", "xlit/1234/7890/",
+}
+local beam_width = 16
+local homophone_limit = 32
+local early_commit_option = "pinyin_sentence_early_commit"
+local proposal_property = "pinyin_sentence_early_proposal"
+local history_property = "pinyin_sentence_history"
+local utf8_char = "[\0-\127\194-\244][\128-\191]*"
+local early_strong_share = 0.995
+local early_stable_share = 0.98
+local early_retained_keys = 4
+
+local function load_dictionary(path)
+    local file = io.open(path, "r")
+    if not file then return nil end
+
+    local root, syllables_seen, max_word_syllables = {}, {}, 0
+    local in_entries = false
+    for line in file:lines() do
+        if in_entries then
+            local text, code, weight = line:match("^([^\t]+)\t([^\t]+)\t(%d+)%s*$")
+            if text and not text:match("^#") and code:match("^[a-z0-5 ]+$") then
+                local syllables = {}
+                for syllable in code:gmatch("%S+") do
+                    local spelling, tone = syllable:match("^([a-z]+)([0-5])$")
+                    if not spelling then
+                        syllables = {}
+                        break
+                    end
+                    syllables[#syllables + 1] = { spelling, tonumber(tone) }
+                end
+                if #syllables > 0 then
+                    local node = root
+                    for _, syllable in ipairs(syllables) do
+                        local spelling, tone = syllable[1], syllable[2]
+                        syllables_seen[spelling .. tone] = syllable
+                        local tones = node[spelling] or {}
+                        node[spelling] = tones
+                        tones[tone] = tones[tone] or {}
+                        node = tones[tone]
+                    end
+                    max_word_syllables = math.max(max_word_syllables, #syllables)
+                    node.words = node.words or {}
+                    node.words[#node.words + 1] = { text = text, weight = tonumber(weight) }
+                end
+            end
+        elseif line:match("^%.%.%.%s*$") then
+            in_entries = true
+        end
+    end
+    file:close()
+    if max_word_syllables > 0 then return root, syllables_seen, max_word_syllables end
+end
+
+local tone_vowels = {
+    a = {"ā", "á", "ǎ", "à"}, e = {"ē", "é", "ě", "è"},
+    i = {"ī", "í", "ǐ", "ì"}, o = {"ō", "ó", "ǒ", "ò"},
+    u = {"ū", "ú", "ǔ", "ù"}, v = {"ǖ", "ǘ", "ǚ", "ǜ"},
+}
+local tone_marks = {"ˉ", "ˊ", "ˇ", "ˋ"}
+
+local function show_syllable(spelling, tone)
+    if spelling == "eh" then
+        return "ê" .. (tone and tone_marks[tone] or "")
+    end
+    local mark_at = spelling:find("a", 1, true) or spelling:find("e", 1, true)
+        or spelling:find("ou", 1, true) or spelling:match(".*()[iouv]")
+    if tone and mark_at then
+        local vowel = spelling:sub(mark_at, mark_at)
+        spelling = spelling:sub(1, mark_at - 1) .. tone_vowels[vowel][tone] .. spelling:sub(mark_at + 1)
+    elseif tone then
+        spelling = spelling .. tone_marks[tone]
+    end
+    return (spelling:gsub("v", "ü"))
+end
+
+local function contains(keys, key)
+    return key ~= "" and keys:find(key, 1, true) ~= nil
+end
+
+local function load_spellings(rules, syllables, neutral_tone_aliases)
+    local projections, codes, prefixes, max_length = {}, {}, {}, 0
+    for _, rule in ipairs(rules) do
+        local kind = rule:match("^%a+")
+        local projection = Projection()
+        assert(projection:load({rule}), "invalid spelling rule: " .. rule)
+        projections[#projections + 1] = {
+            value = projection,
+            keep = kind == "derive" or kind == "fuzz" or kind == "abbrev",
+            abbreviated = kind == "abbrev",
+        }
+    end
+    local function project(original)
+        local variants = {[original] = 0}
+        for _, rule in ipairs(projections) do
+            local next_variants = {}
+            for code, penalty in pairs(variants) do
+                local result = rule.value:apply(code, true)
+                if rule.keep then
+                    next_variants[code] = math.min(next_variants[code] or penalty, penalty)
+                end
+                if result ~= "" then
+                    local cost = (rule.abbreviated and result ~= code) and 1 or penalty
+                    next_variants[result] = math.min(next_variants[result] or cost, cost)
+                end
+            end
+            variants = next_variants
+        end
+        return variants
+    end
+    for original, syllable in pairs(syllables) do
+        local variants = project(original)
+        if neutral_tone_aliases and (syllable[2] == 0 or syllable[2] == 5) then
+            -- Only inherit codes shared by two tones, never their tone keys.
+            local first, second = project(syllable[1] .. "1"), project(syllable[1] .. "2")
+            for code, penalty in pairs(first) do
+                if second[code] and variants[code] == nil then
+                    variants[code] = math.max(penalty, second[code])
+                end
+            end
+        end
+        for code, penalty in pairs(variants) do
+            local entries = codes[code] or {}
+            entries[#entries + 1] = {spelling = syllable[1], tone = syllable[2], penalty = penalty}
+            codes[code] = entries
+            max_length = math.max(max_length, #code)
+        end
+    end
+    for code, entries in pairs(codes) do
+        for length = 1, #code - 1 do
+            local prefix = code:sub(1, length)
+            local matches = prefixes[prefix] or {}
+            prefixes[prefix] = matches
+            for _, entry in ipairs(entries) do
+                if entry.penalty == 0 then matches[entry.spelling .. entry.tone] = entry end
+            end
+        end
+    end
+    return codes, prefixes, max_length
+end
+
+local function syllable_options(input, start, resources)
+    local options = {}
+    for stop = start, math.min(#input, start + resources.max_code_length - 1) do
+        if contains(resources.delimiters, input:sub(stop, stop)) then break end
+        local code = input:sub(start, stop)
+        local entries = resources.codes[code]
+        local next_key = input:sub(stop + 1, stop + 1)
+        local separator = contains(resources.delimiters, next_key)
+        if entries and not contains(resources.finals, next_key) then
+            local last = stop + (separator and 1 or 0)
+            options[#options + 1] = {
+                entries = entries, last = last,
+                display = code .. (separator and last == #input and next_key or ""),
+            }
+        end
+        if separator then break end
+    end
+    return options
+end
+
+local function word_edges(root, options, start, stable, tail)
+    local matches = {}
+
+    local function add_words(node, last, preedit, penalty)
+        if node.words then
+            local words = matches[last] or {}
+            matches[last] = words
+            for _, word in ipairs(node.words) do
+                local previous = words[word.text]
+                if not previous or penalty < previous.penalty or (penalty == previous.penalty
+                    and (word.weight > previous.weight or (word.weight == previous.weight and preedit < previous.preedit))) then
+                    words[word.text] = {text = word.text, weight = word.weight, preedit = preedit, penalty = penalty}
+                end
+            end
+        end
+    end
+
+    local function visit(node, last, preedit, penalty)
+        if tail then
+            if last == tail.start then
+                local display = preedit == "" and tail.prefix or preedit .. " " .. tail.prefix
+                for _, entry in pairs(tail.entries) do
+                    local tones = node[entry.spelling]
+                    if tones and tones[entry.tone] then
+                        add_words(tones[entry.tone], tail.finish, display, penalty)
+                    end
+                end
+                return
+            end
+        elseif last > stable then
+            add_words(node, last, preedit, penalty)
+        end
+        for _, syllable in ipairs(options[last + 1] or {}) do
+            local display = preedit == "" and syllable.display or preedit .. " " .. syllable.display
+            for _, entry in ipairs(syllable.entries) do
+                local tones = node[entry.spelling]
+                if tones and tones[entry.tone] then
+                    visit(tones[entry.tone], syllable.last, display, penalty + entry.penalty)
+                end
+            end
+        end
+    end
+
+    visit(root, start - 1, "", 0)
+    local edges = {}
+    for last, words in pairs(matches) do
+        local entries = {}
+        for _, entry in pairs(words) do entries[#entries + 1] = entry end
+        table.sort(entries, function(a, b)
+            if a.penalty ~= b.penalty then return a.penalty < b.penalty end
+            if a.weight == b.weight then return a.text < b.text end
+            return a.weight > b.weight
+        end)
+        for index = 1, math.min(homophone_limit, #entries) do
+            local entry = entries[index]
+            local chars = {}
+            for char in entry.text:gmatch(utf8_char) do
+                chars[#chars + 1] = char
+            end
+            edges[#edges + 1] = {
+                last = last, text = entry.text, chars = chars, preedit = entry.preedit,
+                abbreviated = entry.penalty > 0,
+                prior = 0.35 * math.log((1 + entry.weight) / (1 + entries[1].weight)) - 1 - 4 * entry.penalty,
+            }
+        end
+    end
+    return edges
+end
+
+local function higher_score(a, b)
+    if a.score == b.score then return a.text < b.text end
+    return a.score > b.score
+end
+
+local function score_edge(state, edge, resources)
+    local model, matcher = resources.model, resources.supplement
+    local a, b, c, d, count = state.a, state.b, state.c, state.d, state.count
+    local match_state, reward = state.match_state, state.reward
+    local score = state.score + edge.prior
+    for _, char in ipairs(edge.chars) do
+        if model then
+            local logp
+            logp, a, b, c, d, count = model.step(a, b, c, d, count, char)
+            score = score + logp
+        end
+        if matcher.count > 0 then
+            local bonus
+            match_state, bonus = supplement.advance(matcher, match_state, char)
+            score, reward = score + bonus, reward + bonus
+        end
+    end
+    return score, match_state, reward, a, b, c, d, count
+end
+
+local function decode(input, resources, history, track_prefixes, cached)
+    local root, model = resources.dictionary, resources.model
+    local stable = -1
+    if cached and cached.history == history and cached.track_prefixes == track_prefixes then
+        local shared = 0
+        local limit = math.min(#input, #cached.input)
+        while shared < limit and input:byte(shared + 1) == cached.input:byte(shared + 1) do
+            shared = shared + 1
+        end
+        if shared == #input and shared == #cached.input then
+            return cached.candidates, cached.consumed, cached
+        end
+        -- Leave one shared key for lookahead. A following apostrophe can
+        -- move a word edge, and the display preserves a trailing apostrophe.
+        stable = shared - 2
+    end
+
+    local first = math.max(0, stable + 1 - resources.max_word_span)
+    local options = {}
+    for position = first + 1, #input do
+        options[position] = syllable_options(input, position, resources)
+    end
+
+    local start = {
+        text = "", preedit = "", score = 0, match_state = 1, reward = 0,
+        a = model and model.bos_id, b = 0, c = 0, d = 0, count = 1,
+    }
+    if history then
+        for char in history:gmatch(utf8_char) do
+            if model then
+                local _
+                _, start.a, start.b, start.c, start.d, start.count =
+                    model.step(start.a, start.b, start.c, start.d, start.count, char)
+            end
+            start.match_state = supplement.advance(resources.supplement, start.match_state, char)
+        end
+    end
+    local states = { [0] = { [""] = start } }
+    local beams = {}
+    local candidates, consumed = {}, 0
+    if stable >= 0 then
+        -- The retained beams hold original scores without the sentence-end bonus.
+        for last = 0, stable do
+            local beam = cached.beams[last]
+            beams[last] = beam
+            if beam and last > 0 then candidates, consumed = beam, last end
+        end
+    end
+    for last = first, #input do
+        local beam = beams[last]
+        if last > stable and states[last] then
+            beam = {}
+            for _, state in pairs(states[last]) do beam[#beam + 1] = state end
+            states[last] = nil
+            table.sort(beam, higher_score)
+            beams[last] = beam
+        end
+        if beam then
+            if last > 0 then candidates, consumed = beam, last end
+            if last < #input then
+                -- Limit partial paths at each input boundary before scoring their continuations.
+                local edges = word_edges(root, options, last + 1, stable)
+                for index = 1, math.min(beam_width, #beam) do
+                    local state = beam[index]
+                    for _, edge in ipairs(edges) do
+                        local score, match_state, reward, a, b, c, d, count = score_edge(state, edge, resources)
+                        local text = state.text .. edge.text
+                        local next_states = states[edge.last] or {}
+                        states[edge.last] = next_states
+                        local previous = next_states[text]
+                        if not previous or score >= previous.score then
+                            local preedit = state.preedit == "" and edge.preedit or state.preedit .. " " .. edge.preedit
+                            if not previous or score > previous.score or preedit < previous.preedit then
+                                next_states[text] = {
+                                    text = text, preedit = preedit, score = score, a = a, b = b, c = c, d = d, count = count,
+                                    match_state = match_state, reward = reward,
+                                    last = edge.last, previous = track_prefixes and state or nil,
+                                    abbreviated = state.abbreviated or edge.abbreviated,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if model and consumed == #input then
+        local ranked = {}
+        for i, state in ipairs(candidates) do
+            ranked[i] = {
+                text = state.text, preedit = state.preedit, last = state.last, previous = state.previous,
+                reward = state.reward,
+                score = state.score + model.step(state.a, state.b, state.c, state.d, state.count, reader.EOS),
+            }
+        end
+        table.sort(ranked, higher_score)
+        candidates = ranked
+    end
+    local snapshot = {
+        input = input, history = history, track_prefixes = track_prefixes,
+        beams = beams, candidates = candidates, consumed = consumed,
+    }
+    return candidates, consumed, snapshot
+end
+
+local function early_prefix(input, candidates, consumed, previous_evidence)
+    local best = candidates[1]
+    if not best then return end
+
+    -- Require agreement on both the emitted text and the consumed input boundary.
+    local best_model_score = -math.huge
+    for _, candidate in ipairs(candidates) do
+        best_model_score = math.max(best_model_score, candidate.score - candidate.reward)
+    end
+    local total, prefix_mass = 0, {}
+    for _, candidate in ipairs(candidates) do
+        local mass = math.exp(candidate.score - candidate.reward - best_model_score)
+        total = total + mass
+        local prefix = candidate.previous
+        while prefix and prefix.last do
+            local key = prefix.last .. ":" .. prefix.text
+            prefix_mass[key] = (prefix_mass[key] or 0) + mass
+            prefix = prefix.previous
+        end
+    end
+
+    local exact = consumed == #input
+    local evidence = {}
+    for key, mass in pairs(prefix_mass) do
+        local share = mass / total
+        if share >= early_stable_share then
+            local previous = previous_evidence[key]
+            evidence[key] = {
+                count = previous and previous.count + 1 or 1,
+                strong = share >= early_strong_share,
+                exact = exact or (previous and previous.exact),
+            }
+        end
+    end
+    local prefix = best.previous
+    while prefix and prefix.last do
+        local _, char_count = prefix.text:gsub(utf8_char, "")
+        local key = prefix.last .. ":" .. prefix.text
+        local current, previous = evidence[key], previous_evidence[key]
+        -- A completion can confirm an older prefix, provided its suffix has
+        -- at least one fully typed syllable and the prefix had exact evidence.
+        if current and previous and current.exact and not prefix.abbreviated and char_count >= 2
+            and prefix.last < consumed and #input - prefix.last >= early_retained_keys
+            and (current.count >= 3 or (current.strong and previous.strong)) then
+            return prefix, evidence
+        end
+        prefix = prefix.previous
+    end
+    return nil, evidence
+end
+
+local function prefix_completions(dictionary, matches)
+    local best = {}
+    for _, match in pairs(matches) do
+        local tones = dictionary[match.spelling]
+        local node = tones and tones[match.tone]
+        for _, word in ipairs(node and node.words or {}) do
+            if word.text:match("^" .. utf8_char .. "$") then
+                local entry = best[word.text]
+                local tone = match.tone
+                local reading = show_syllable(match.spelling, tone >= 1 and tone <= 4 and tone or nil)
+                if not entry or word.weight > entry.weight
+                    or (word.weight == entry.weight and reading < entry.reading) then
+                    best[word.text] = {text = word.text, weight = word.weight, reading = reading}
+                end
+            end
+        end
+    end
+    local entries = {}
+    for _, entry in pairs(best) do entries[#entries + 1] = entry end
+    table.sort(entries, function(a, b)
+        if a.weight == b.weight then return a.text < b.text end
+        return a.weight > b.weight
+    end)
+    return entries
+end
+
+local function complete_tail(input, consumed, snapshot, resources)
+    local prefix = input:sub(consumed + 1)
+    local entries = resources.prefixes[prefix]
+    if consumed == 0 or not entries then return end
+
+    local first = math.max(0, #input - resources.max_word_span)
+    local options = {}
+    for position = first + 1, consumed do
+        options[position] = syllable_options(input, position, resources)
+    end
+    local tail = {start = consumed, finish = #input, prefix = prefix, entries = entries}
+    local best = {}
+    local model = resources.model
+    for position = first, consumed do
+        local beam = snapshot.beams[position]
+        if beam then
+            local edges = word_edges(resources.dictionary, options, position + 1, consumed, tail)
+            for index = 1, math.min(beam_width, #beam) do
+                local state = beam[index]
+                for _, edge in ipairs(edges) do
+                    local score, _, reward, a, b, c, d, count = score_edge(state, edge, resources)
+                    if model then
+                        score = score + model.step(a, b, c, d, count, reader.EOS)
+                    end
+                    local text = state.text .. edge.text
+                    local preedit = state.preedit == "" and edge.preedit or state.preedit .. " " .. edge.preedit
+                    local previous = best[text]
+                    if not previous or score > previous.score or (score == previous.score and preedit < previous.preedit) then
+                        best[text] = {
+                            text = text, preedit = preedit, score = score, reward = reward,
+                            previous = snapshot.track_prefixes and state or nil,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    local candidates = {}
+    for _, candidate in pairs(best) do candidates[#candidates + 1] = candidate end
+    table.sort(candidates, higher_score)
+    if #candidates > 0 then return candidates end
+end
+
+local resources_by_spelling, lexicons_by_directory = {}, {}
+
+function M.init(env)
+    local user_dir = rime_api.get_user_data_dir()
+    local shared_dir = rime_api.get_shared_data_dir()
+    local config = env.engine.schema.config
+    local algebra = config:get_list("speller/algebra")
+    local rules = default_algebra
+    if algebra then
+        rules = {}
+        for index = 0, algebra.size - 1 do
+            rules[#rules + 1] = algebra:get_value_at(index).value
+        end
+    end
+    local delimiters = config:get_string("speller/delimiter") or " '"
+    local finals = config:get_string("speller/finals") or ""
+    local neutral_tone_aliases = config:get_bool("pinyin_sentence/neutral_tone_aliases")
+    local directory_key = user_dir .. "\0" .. shared_dir
+    local key = table.concat({directory_key, delimiters, finals, neutral_tone_aliases and "1" or "0",
+        table.concat(rules, "\0")}, "\0")
+    local resources = resources_by_spelling[key]
+    if not resources then
+        local lexicon = lexicons_by_directory[directory_key]
+        if not lexicon then
+            local dictionary, syllables, max_word_syllables = load_dictionary(user_dir .. "/pinyin.dict.yaml")
+            if not dictionary and shared_dir ~= user_dir then
+                dictionary, syllables, max_word_syllables = load_dictionary(shared_dir .. "/pinyin.dict.yaml")
+            end
+            if not dictionary then
+                log.error("pinyin_sentence: cannot load pinyin.dict.yaml")
+                return
+            end
+            lexicon = {
+                dictionary = dictionary, syllables = syllables, max_word_syllables = max_word_syllables,
+                supplement = supplement.load_default(),
+            }
+            lexicons_by_directory[directory_key] = lexicon
+        end
+        if not lexicon.model then
+            local model, err = reader.try_load()
+            if not model then log.warning("pinyin_sentence: " .. err) end
+            lexicon.model = model
+        end
+        local codes, prefixes, max_code_length = load_spellings(rules, lexicon.syllables, neutral_tone_aliases)
+        resources = {
+            dictionary = lexicon.dictionary, codes = codes, prefixes = prefixes, max_code_length = max_code_length,
+            supplement = lexicon.supplement,
+            delimiters = delimiters, finals = finals,
+            max_word_span = (max_code_length + 1) * lexicon.max_word_syllables, model = lexicon.model,
+        }
+        -- Keep successful loads for the life of the Lua module. Reopening a
+        -- session must not repeat model and dictionary loading on a key event.
+        if lexicon.model then resources_by_spelling[key] = resources end
+    end
+    env.resources = resources
+    local formats = config:get_list("translator/preedit_format")
+    if formats then env.preedit_formatter = Projection(formats) end
+    env.clear_decode = env.engine.context.update_notifier:connect(function(context)
+        if context.input == "" then
+            env.decode_cache = nil
+            env.early_input, env.early_evidence, env.early_result = nil, nil, nil
+        end
+    end)
+end
+
+function M.fini(env)
+    if env.clear_decode then env.clear_decode:disconnect() end
+end
+
+function M.func(input, segment, env)
+    if not segment:has_tag("abc") or input == "" then return end
+    local resources = env.resources
+    if not resources then return end
+    local context = env.engine and env.engine.context
+    local whole_input = context and segment.start == 0 and context.input == input
+    local history = segment.start == 0 and context and context:get_property(history_property)
+    local track_prefixes = whole_input and resources.model and context:get_option(early_commit_option)
+    local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env.decode_cache)
+    env.decode_cache = snapshot
+    local exact_consumed = consumed
+    if consumed < #input then
+        if snapshot.tail_candidates == nil then
+            snapshot.tail_candidates = complete_tail(input, consumed, snapshot, resources) or false
+        end
+        if snapshot.tail_candidates then
+            candidates, consumed = snapshot.tail_candidates, #input
+        end
+    end
+    if whole_input then
+        if track_prefixes then
+            if input ~= env.early_input then
+                local previous = env.early_input and input:sub(1, #env.early_input) == env.early_input
+                    and env.early_evidence or {}
+                local prefix, evidence
+                if consumed == #input then
+                    prefix, evidence = early_prefix(input, candidates, exact_consumed, previous)
+                end
+                env.early_input, env.early_evidence, env.early_result = input, evidence, prefix
+            end
+        else
+            env.early_input, env.early_evidence, env.early_result = nil, nil, nil
+        end
+        local prefix = env.early_result
+        context:set_property(proposal_property, prefix and (input .. "\t" .. prefix.last .. "\t" .. prefix.text) or "")
+    end
+    local completions
+    if resources.prefixes[input] and (#input == 1 or #candidates == 0) then
+        completions = prefix_completions(resources.dictionary, resources.prefixes[input])
+    end
+    -- An unmatched tail stays in the composition. A pending tone belongs to its syllable.
+    if (#candidates == 0 and (not completions or #completions == 0))
+        or contains(resources.finals, input:sub(consumed + 1, consumed + 1)) then
+        -- Some hosts clear a composition that has no candidate, even for
+        -- a valid unfinished spelling such as "n" before "ni".
+        yield(Candidate("pinyin_sentence_raw", segment.start, segment._end, input, ""))
+        return
+    end
+    local count = math.min(homophone_limit, #candidates)
+    local seen = completions and {}
+    for index = 1, count do
+        local entry = candidates[index]
+        local candidate = Candidate("pinyin_sentence", segment.start, segment.start + consumed, entry.text, "")
+        candidate.preedit = env.preedit_formatter and env.preedit_formatter:apply(entry.preedit, true) or entry.preedit
+        if seen then seen[entry.text] = true end
+        yield(candidate)
+    end
+    for _, entry in ipairs(completions or {}) do
+        if count == homophone_limit then break end
+        if not seen[entry.text] then
+            local candidate = Candidate("pinyin_sentence_completion", segment.start, segment._end, entry.text, entry.reading)
+            candidate.preedit = input
+            yield(candidate)
+            count = count + 1
+        end
+    end
+end
+
+M.processor = {}
+
+function M.processor.init(env)
+    local context = env.engine.context
+    local config = env.engine.schema.config
+    env.finals = config:get_string("speller/finals") or ""
+    env.delimiters = config:get_string("speller/delimiter") or " '"
+    env.alphabet = config:get_string("speller/alphabet") or "abcdefghijklmnopqrstuvwxyz"
+    env.update_connection = context.update_notifier:connect(function(ctx)
+        if ctx.input == "" then
+            env.edited = false
+            ctx:set_property(history_property, "")
+            ctx:set_property(proposal_property, "")
+        end
+    end)
+end
+
+function M.processor.func(key, env)
+    if key:release() then return 2 end
+    local context = env.engine.context
+    if not context:get_option(early_commit_option) or context:get_option("ascii_mode") then return 2 end
+    local input = context.input
+    if input == "" then return 2 end
+
+    local code = key.keycode
+    local letter = code >= 32 and code <= 126 and string.char(code) or ""
+    if key:ctrl() or key:alt() or key:super() then
+        env.edited = true
+        return 2
+    end
+    if not contains(env.alphabet, letter) or contains(env.finals, letter) or contains(env.delimiters, letter) then
+        if not contains(env.finals, letter) and not contains(env.delimiters, letter) then env.edited = true end
+        return 2
+    end
+    if env.edited or context.caret_pos ~= #input or context.composition:empty() then return 2 end
+    local segment = context.composition:back()
+    if segment.start ~= 0 or segment.selected_index ~= 0 then return 2 end
+
+    local raw, boundary, text = (context:get_property(proposal_property) or ""):match("^([^\t]+)\t(%d+)\t(.+)$")
+    if raw ~= input then return 2 end
+    local selected = context:get_selected_candidate()
+    if not selected or selected.text:sub(1, #text) ~= text then return 2 end
+
+    local history = (context:get_property(history_property) or "") .. text
+    local chars = {}
+    for char in history:gmatch(utf8_char) do chars[#chars + 1] = char end
+    context:set_property(history_property, table.concat(chars, "", math.max(1, #chars - 3)))
+    env.engine:commit_text(text)
+    context.input = input:sub(tonumber(boundary) + 1) .. letter
+    return 1
+end
+
+function M.processor.fini(env)
+    env.update_connection:disconnect()
+end
+
+return M

@@ -14,7 +14,7 @@
 
 local function init(env)
     -- 初始化 easy_en 词典 Memory 对象，用于大写输入时的小写回查
-    local ok, mem = pcall(Memory, env.engine, env.engine.schema, "easy_en")
+    local ok, mem = pcall(Memory, env.engine, env.engine.schema, "translator")
     if ok then
         env.easy_en_mem = mem
     end

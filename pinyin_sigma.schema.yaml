@@ -2,6 +2,8 @@
 # encoding: utf-8
 
 __include: pinyin.schema:/
+__patch:
+  translator/dictionary: null
 
 schema:
   schema_id: pinyin_sigma
@@ -16,68 +18,66 @@ schema:
 
 speller:
   algebra:
-    __include: common.yaml:/algebra/wanxiang_tone_to_1234
-    __append:
-      - xform/^r5$/er5/
-      # 省略聲調
-      - derive/^([a-z]+)[0-5]$/$1/
-      - 'erase/^.*5$/'
+    - xform/^r5$/er5/
+    # 省略聲調
+    - derive/^([a-z]+)[0-5]$/$1/
+    - 'erase/^.*5$/'
 
-      # 西戈码转写规则
+    # 西戈码转写规则
 
-      # 特殊处理
-      - xform/er/EO/  # er 使用 eo 打出
-      - derive/(^|\W)ou/$1ov/  # ou 与 bu 同键，用 oü 来输入 ou
-      - derive/fo(\d|$)/fe$1/ # fo 与 ao 同键，用 fe 来输入 fo
-      - derive/ri/ro/ # ri 与 huai 同键，用 ro 来输入 ri
+    # 特殊处理
+    - xform/er/EO/  # er 使用 eo 打出
+    - derive/(^|\W)ou/$1ov/  # ou 与 bu 同键，用 oü 来输入 ou
+    - derive/fo(\d|$)/fe$1/ # fo 与 ao 同键，用 fe 来输入 fo
+    - derive/ri/ro/ # ri 与 huai 同键，用 ro 来输入 ri
 
-      # z c s 最后加 h 可换成 zh ch sh
-      # zh ch sh 最后加 h 可换成 z c s
-      - derive/^([zcs])h([a-z]+)/$1$2H/
-      - derive/^([zcs])([a-z]+)/$1h$2H/
+    # z c s 最后加 h 可换成 zh ch sh
+    # zh ch sh 最后加 h 可换成 z c s
+    - derive/^([zcs])h([a-z]+)/$1$2H/
+    - derive/^([zcs])([a-z]+)/$1h$2H/
 
-      # 韵母映射
-      - xform/(\w)ng/$1T/
-      - xform/io/N/
-      - xform/([jqx])ua/$1O/
-      - derive/(y)ua/$1O/ # y 开头的 ua 可以使用 üa 来输入
-      - xform/ua/X/
-      - xform/ia/S/
-      - xform/n/N/
-      - xform/v/N/
-      - xform/e/E/
-      - xform/o/O/
-      - xform/i/Y/
-      - xform/([jqx])u/$1N/ # j q x 后的 u 需要使用 ü 来输入
-      - derive/(y)u/$1N/ # yu 可以使用 ü 来输入
-      - xform/u/W/
-      - xform/a/A/
+    # 韵母映射
+    - xform/(\w)ng/$1T/
+    - xform/io/N/
+    - xform/([jqx])ua/$1O/
+    - derive/(y)ua/$1O/ # y 开头的 ua 可以使用 üa 来输入
+    - xform/ua/X/
+    - xform/ia/S/
+    - xform/n/N/
+    - xform/v/N/
+    - xform/e/E/
+    - xform/o/O/
+    - xform/i/Y/
+    - xform/([jqx])u/$1N/ # j q x 后的 u 需要使用 ü 来输入
+    - derive/(y)u/$1N/ # yu 可以使用 ü 来输入
+    - xform/u/W/
+    - xform/a/A/
 
-      # 声母映射
-      - xform/^[qk]/Q/
-      - xform/^p/QQ/
-      - xform/^t/T/
-      - xform/^l/L/
-      - xform/^n/N/
-      - xform/^ch/C/
-      - xform/^c/CC/
-      - xform/^[jg]/J/
-      - xform/^m/JJ/
-      - xform/^d/E/
-      - xform/^b/O/
-      - xform/^y/Y/
-      - xform/^zh/Z/
-      - xform/^z/ZZ/
-      - xform/^[xh]/X/
-      - xform/^r/XX/
-      - xform/^w/W/
-      - xform/^f/A/
-      - xform/^sh/S/
-      - xform/^s/SS/
+    # 声母映射
+    - xform/^[qk]/Q/
+    - xform/^p/QQ/
+    - xform/^t/T/
+    - xform/^l/L/
+    - xform/^n/N/
+    - xform/^ch/C/
+    - xform/^c/CC/
+    - xform/^[jg]/J/
+    - xform/^m/JJ/
+    - xform/^d/E/
+    - xform/^b/O/
+    - xform/^y/Y/
+    - xform/^zh/Z/
+    - xform/^z/ZZ/
+    - xform/^[xh]/X/
+    - xform/^r/XX/
+    - xform/^w/W/
+    - xform/^f/A/
+    - xform/^sh/S/
+    - xform/^s/SS/
 
-      - xlit/ABCDEFGHIJKLMNOPQRSTUVWXYZ/abcdefghijklmnopqrstuvwxyz/
-      # 符號標調
-      - 'xlit 1234 7890'
+    - xlit/ABCDEFGHIJKLMNOPQRSTUVWXYZ/abcdefghijklmnopqrstuvwxyz/
+    # 符號標調
+    - 'xlit 1234 7890'
 
 
 preedit_format_西戈拼音:
@@ -156,7 +156,6 @@ preedit_format_西戈拼音:
     - xform/([jqxy])ü/$1u/ # j q x y 后的 ü 需要显示成 u
 
 translator:
-  prism: pinyin_sigma
   preedit_format:
     __patch:
       - preedit_format_西戈拼音

@@ -3,6 +3,7 @@ build/
 *.log
 *.userdb
 /*.txt
+!/sentence.supplement.txt
 *.tsv
 
 weasel.*

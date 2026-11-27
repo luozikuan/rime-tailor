@@ -1,3 +1,4 @@
 *.dict.yaml filter=lfs diff=yaml merge=lfs -text
 *.dict.yaml filter=lfs diff=lfs merge=lfs -text
 *.bin filter=lfs diff=lfs merge=lfs -text
+/models/sentence-fivegram-mobile.bin -filter -diff -merge -text

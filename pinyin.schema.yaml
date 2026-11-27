@@ -4,30 +4,25 @@
 schema:
   schema_id: pinyin
   name: 拼音
-  version: "2026-01-29"
-  author:
-    - 佚名
+  version: "2026-11-27"
   description: |
-    「漢語拼音」
-    用 7890 輸入四聲
-    用 - = 鍵翻頁
-    拼音碼表根據 CC-CEDICT 改編
-  dependencies:
-    # - wubi
+    全拼整句，7890 标记一至四声，未标声调的音节匹配任意声调。
+    用英文单引号隔开音节，词典和字级 5-gram 在首次输入时加载。
 
-__include: common.yaml:/switches
-__include: common.yaml:/opencc_config
 __include: common.yaml:/punctuator
-__include: common.yaml:/octagram/enable_wanxiang_grammar
+
+switches:
+  - name: pinyin_sentence_early_commit
+    reset: 1
+    states: [ 提前上屏关, 提前上屏开 ]
 
 engine:
   processors:
     - ascii_composer
     - recognizer
-    - "lua_processor@*preedit_tips" # 快捷上屏，须在 key_binder 之前（否则 minus 被翻页吃掉）
     - key_binder
-    - lua_processor@*select_character # 以词定字
-    - lua_processor@*tone_fallback   # 放在 speller 之前
+    - lua_processor@*tone_fallback
+    - lua_processor@*pinyin_sentence*processor
     - speller
     - punctuator
     - selector
@@ -41,50 +36,22 @@ engine:
     - fallback_segmentor
   translators:
     - punct_translator
-    - script_translator
-    - "lua_translator@*calculator_translator"
+    - lua_translator@*pinyin_sentence
   filters:
-    - "simplifier@personal"
     - uniquifier
 
-# 可选配置（不配置则默认排除反查键 `）
-tone_fallback:
-  tone_chars: '7890'
-  exclude_patterns: # 排除模式(匹配到则不触发回退)
-    - "`"                # 排除反查键 `
-
-
-# 拼写设定
 speller:
   alphabet: zyxwvutsrqponmlkjihgfedcba7890
   initials: zyxwvutsrqponmlkjihgfedcba
   finals: '7890'
-  delimiter: " '"
+  delimiter: "'"
+  # pinyin.dict.yaml 的音节格式为 ni3、hao3 等。
   algebra:
-    __include: common.yaml:/algebra/wanxiang_tone_to_1234
-    __append:
-      - xform/^r5$/er5/
-      # 省略韻母和聲調
-      - abbrev/^([a-z]).+$/$1/
-      - abbrev/^([zcs]h).+$/$1/
-      # 省略韻母
-      - abbrev/^([a-z])(.+)([0-5])$/$1$3/
-      - abbrev/^([zcs]h)(.+)([0-5])$/$1$3/
-      - derive/^([nl])ve/$1ue/
-      - derive/^([jqxy])u/$1v/
-      - derive/([dtnlgkhrzcs])un/$1uen/
-      - derive/ui/uei/
-      - derive/iu/iou/
-      - derive/ao/oa/
-      - derive/([aeiou])ng/$1gn/
-      - derive/([iu])a(o|ng?)/a$1$2/
-      # 省略聲調
-      - derive/^([a-z]+)[0-5]$/$1/
-      - derive/([dtngkhrzcs])o(u|ng)$/$1o/
-      - derive/ong$/on/
-      - 'erase/^.*5$/'
-      # 符號標調
-      - 'xlit/1234/7890/'
+    - derive/^([nl])ve/$1ue/
+    - derive/^([jqxy])u/$1v/
+    - derive/^([a-z]+)[0-5]$/$1/
+    - 'erase/^.*[05]$/'
+    - xlit/1234/7890/
 
 preedit_format_全拼:
   __append:
@@ -95,17 +62,13 @@ preedit_format_全拼:
     - xform/eh/ê/
 
 translator:
+  # 供虎整句的拼音反查生成词典和拼写索引。
   dictionary: pinyin
-  # dictionary: wanxiang  # MARK：切换到万象拼音词库
-
-  spelling_hints: 5  # ～字以內候選標註完整帶調拼音
   preedit_format:
     __patch:
       - preedit_format_全拼
       - common.yaml:/translator/preedit_7890_as_tone
       - common.yaml:/translator/preedit_show_tone
-  comment_format:
-    __include: common.yaml:/translator/pinyin_comment
 
 key_binder:
   import_preset: default
@@ -118,4 +81,3 @@ recognizer:
   import_preset: default
   patterns:
     punct: '^/([0-9]0?|[A-Za-z]+)$'
-    expression: '^=.*$'

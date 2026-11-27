@@ -2,6 +2,8 @@
 # encoding: utf-8
 
 __include: pinyin.schema:/
+__patch:
+  translator/dictionary: null
 
 schema:
   schema_id: pinyin_flypy
@@ -16,53 +18,51 @@ schema:
 
 speller:
   algebra:
-    __include: common.yaml:/algebra/wanxiang_tone_to_1234
-    __append:
-      - xform/^r5$/er5/
-      # 省略聲調
-      - derive/^([a-z]+)[0-5]$/$1/
-      - derive/([dtngkhrzcs])o(u|ng)$/$1o/
-      - derive/ong$/on/
-      - 'erase/^.*5$/'
-      # 小鹤双拼符號
-      - derive/^ng(\d)$/eng$1/
-      - xform/^n(\d)/en$1/
-      - xform/^m(\d)(;.*)/me$1$2/
-      - derive/^([jqxy])u(\d)$/$1v$2/
-      - derive/^([aoe])([ioun])(\d)$/$1$1$2$3/
-      - xform/^([aoe])(ng)?(\d)$/$1$1$2$3/
-      - xform/iu(\d)$/Ⓠ$1/
-      - xform/(.)ei(\d)$/$1Ⓦ$2/
-      - xform/uan(\d)$/Ⓡ$1/
-      - xform/[uv]e(\d)$/Ⓣ$1/
-      - xform/un(\d)$/Ⓨ$1/
-      - xform/^sh/Ⓤ/
-      - xform/^ch/Ⓘ/
-      - xform/^zh/Ⓥ/
-      - xform/uo(\d)$/Ⓞ$1/
-      - xform/ie(\d)$/Ⓟ$1/
-      - xform/(.)i?ong(\d)$/$1Ⓢ$2/
-      - xform/ing(\d)$/Ⓚ$1/
-      - xform/uai(\d)$/Ⓚ$1/
-      - xform/(.)ai(\d)$/$1Ⓓ$2/
-      - xform/(.)eng(\d)$/$1Ⓖ$2/
-      - xform/(.)en(\d)$/$1Ⓕ$2/
-      - xform/[iu]ang(\d)$/Ⓛ$1/
-      - xform/(.)ang(\d)$/$1Ⓗ$2/
-      - xform/ian(\d)$/Ⓜ$1/
-      - xform/(.)an(\d)$/$1Ⓙ$2/
-      - xform/(.)ou(\d)$/$1Ⓩ$2/
-      - xform/[iu]a(\d)$/Ⓧ$1/
-      - xform/iao(\d)$/Ⓝ$1/
-      - xform/(.)ao(\d)$/$1Ⓒ$2/
-      - xform/ui(\d)$/Ⓥ$1/
-      - xform/in(\d)$/Ⓑ$1/
-      - xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⒿⓀⓁⓏⓍⒸⓋⒷⓃⓂ/qwrtyuiopsdfghjklzxcvbnm/
-      - xform/^(aj|ac|ad|ew|ef|oz)(\d?)$//
-      - derive/^(..)(\d)$/$1/
-      - derive/^(.).+(\d)$/$1$2/
-      # 符號標調
-      - 'xlit 1234 7890'
+    - xform/^r5$/er5/
+    # 省略聲調
+    - derive/^([a-z]+)[0-5]$/$1/
+    - derive/([dtngkhrzcs])o(u|ng)$/$1o/
+    - derive/ong$/on/
+    - 'erase/^.*5$/'
+    # 小鹤双拼符號
+    - derive/^ng(\d)$/eng$1/
+    - xform/^n(\d)/en$1/
+    - xform/^m(\d)(;.*)/me$1$2/
+    - derive/^([jqxy])u(\d)$/$1v$2/
+    - derive/^([aoe])([ioun])(\d)$/$1$1$2$3/
+    - xform/^([aoe])(ng)?(\d)$/$1$1$2$3/
+    - xform/iu(\d)$/Ⓠ$1/
+    - xform/(.)ei(\d)$/$1Ⓦ$2/
+    - xform/uan(\d)$/Ⓡ$1/
+    - xform/[uv]e(\d)$/Ⓣ$1/
+    - xform/un(\d)$/Ⓨ$1/
+    - xform/^sh/Ⓤ/
+    - xform/^ch/Ⓘ/
+    - xform/^zh/Ⓥ/
+    - xform/uo(\d)$/Ⓞ$1/
+    - xform/ie(\d)$/Ⓟ$1/
+    - xform/(.)i?ong(\d)$/$1Ⓢ$2/
+    - xform/ing(\d)$/Ⓚ$1/
+    - xform/uai(\d)$/Ⓚ$1/
+    - xform/(.)ai(\d)$/$1Ⓓ$2/
+    - xform/(.)eng(\d)$/$1Ⓖ$2/
+    - xform/(.)en(\d)$/$1Ⓕ$2/
+    - xform/[iu]ang(\d)$/Ⓛ$1/
+    - xform/(.)ang(\d)$/$1Ⓗ$2/
+    - xform/ian(\d)$/Ⓜ$1/
+    - xform/(.)an(\d)$/$1Ⓙ$2/
+    - xform/(.)ou(\d)$/$1Ⓩ$2/
+    - xform/[iu]a(\d)$/Ⓧ$1/
+    - xform/iao(\d)$/Ⓝ$1/
+    - xform/(.)ao(\d)$/$1Ⓒ$2/
+    - xform/ui(\d)$/Ⓥ$1/
+    - xform/in(\d)$/Ⓑ$1/
+    - xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⒿⓀⓁⓏⓍⒸⓋⒷⓃⓂ/qwrtyuiopsdfghjklzxcvbnm/
+    - xform/^(aj|ac|ad|ew|ef|oz)(\d?)$//
+    - derive/^(..)(\d)$/$1/
+    - derive/^(.).+(\d)$/$1$2/
+    # 符號標調
+    - 'xlit 1234 7890'
 
 preedit_format_小鹤双拼:
   __append:
@@ -102,8 +102,10 @@ preedit_format_小鹤双拼:
     - xform/([jqxy])v/$1u/
     - xform/([nl])v/$1ü/
 
+pinyin_sentence:
+  neutral_tone_aliases: true
+
 translator:
-  prism: pinyin_flypy
   preedit_format:               # preedit_format 影响到输入框的显示和“Shift+回车”上屏的字符
     __patch:
       - preedit_format_小鹤双拼

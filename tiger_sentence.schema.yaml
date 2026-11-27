@@ -34,9 +34,9 @@ switches:
     abbrev: [ 关, 弱, 中, 强 ]
 engine:
   processors:
-    - lua_processor@tiger_sentence_ascii
+    - lua_processor@*tiger_sentence*ascii_component
     - recognizer
-    - lua_processor@tiger_sentence_processor
+    - lua_processor@*tiger_sentence*processor_component
     - key_binder
     - speller
     - punctuator
@@ -52,13 +52,11 @@ engine:
   translators:
     - punct_translator
     - script_translator@rvlk
-    - lua_translator@tiger_sentence_translator
+    - lua_translator@*tiger_sentence*translator
   filters:
-    - lua_filter@tiger_sentence_buffer_filter
+    - lua_filter@*tiger_sentence*buffer_filter
     - lua_filter@*tiger_yin_comment
     - uniquifier #过滤重复
-
-__include: common.yaml:/opencc_config
 
 speller:
   alphabet: "zyxwvutsrqponmlkjihgfedcba;'0123456789~"
