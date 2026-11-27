@@ -1,6 +1,7 @@
 local reader = require("tiger_sentence_ngram").new()
 local supplement = require("sentence_supplement")
 local learning = require("sentence_learning")
+local dictionary_reader = require("pinyin_sentence_dictionary")
 
 local M = {}
 local default_algebra = {
@@ -9,6 +10,8 @@ local default_algebra = {
 }
 local beam_width = 16
 local homophone_limit = 32
+local decode_heap_threshold_kib = 18 * 1024
+local decode_heap_growth_kib = 4 * 1024
 local early_commit_option = "pinyin_sentence_early_commit"
 local proposal_property = "pinyin_sentence_early_proposal"
 local history_property = "pinyin_sentence_history"
@@ -16,48 +19,6 @@ local utf8_char = "[\0-\127\194-\244][\128-\191]*"
 local early_strong_share = 0.995
 local early_stable_share = 0.98
 local early_retained_keys = 4
-
-local function load_dictionary(path)
-    local file = io.open(path, "r")
-    if not file then return nil end
-
-    local root, syllables_seen, max_word_syllables = {}, {}, 0
-    local in_entries = false
-    for line in file:lines() do
-        if in_entries then
-            local text, code, weight = line:match("^([^\t]+)\t([^\t]+)\t(%d+)%s*$")
-            if text and not text:match("^#") and code:match("^[a-z0-5 ]+$") then
-                local syllables = {}
-                for syllable in code:gmatch("%S+") do
-                    local spelling, tone = syllable:match("^([a-z]+)([0-5])$")
-                    if not spelling then
-                        syllables = {}
-                        break
-                    end
-                    syllables[#syllables + 1] = { spelling, tonumber(tone) }
-                end
-                if #syllables > 0 then
-                    local node = root
-                    for _, syllable in ipairs(syllables) do
-                        local spelling, tone = syllable[1], syllable[2]
-                        syllables_seen[spelling .. tone] = syllable
-                        local tones = node[spelling] or {}
-                        node[spelling] = tones
-                        tones[tone] = tones[tone] or {}
-                        node = tones[tone]
-                    end
-                    max_word_syllables = math.max(max_word_syllables, #syllables)
-                    node.words = node.words or {}
-                    node.words[#node.words + 1] = { text = text, weight = tonumber(weight) }
-                end
-            end
-        elseif line:match("^%.%.%.%s*$") then
-            in_entries = true
-        end
-    end
-    file:close()
-    if max_word_syllables > 0 then return root, syllables_seen, max_word_syllables end
-end
 
 local tone_vowels = {
     a = {"ā", "á", "ǎ", "à"}, e = {"ē", "é", "ě", "è"},
@@ -117,9 +78,9 @@ local function load_spellings(rules, syllables, neutral_tone_aliases)
     end
     for original, syllable in pairs(syllables) do
         local variants = project(original)
-        if neutral_tone_aliases and (syllable[2] == 0 or syllable[2] == 5) then
+        if neutral_tone_aliases and (syllable.tone == 0 or syllable.tone == 5) then
             -- Only inherit codes shared by two tones, never their tone keys.
-            local first, second = project(syllable[1] .. "1"), project(syllable[1] .. "2")
+            local first, second = project(syllable.spelling .. "1"), project(syllable.spelling .. "2")
             for code, penalty in pairs(first) do
                 if second[code] and variants[code] == nil then
                     variants[code] = math.max(penalty, second[code])
@@ -128,7 +89,7 @@ local function load_spellings(rules, syllables, neutral_tone_aliases)
         end
         for code, penalty in pairs(variants) do
             local entries = codes[code] or {}
-            entries[#entries + 1] = {spelling = syllable[1], tone = syllable[2], penalty = penalty}
+            entries[#entries + 1] = {spelling = syllable.spelling, tone = syllable.tone, id = syllable.id, penalty = penalty}
             codes[code] = entries
             max_length = math.max(max_length, #code)
         end
@@ -169,47 +130,46 @@ end
 local function word_edges(root, options, start, stable, tail)
     local matches = {}
 
-    local function add_words(node, last, preedit, penalty)
-        if node.words then
-            local words = matches[last] or {}
-            matches[last] = words
-            for _, word in ipairs(node.words) do
-                local previous = words[word.text]
-                if not previous or penalty < previous.penalty or (penalty == previous.penalty
-                    and (word.weight > previous.weight or (word.weight == previous.weight and preedit < previous.preedit))) then
-                    words[word.text] = {text = word.text, weight = word.weight, preedit = preedit, penalty = penalty}
-                end
+    local function add_words(data, node, last, preedit, penalty)
+        for text, weight in dictionary_reader.words(data, node) do
+            local words = matches[last]
+            if not words then
+                words = {}
+                matches[last] = words
+            end
+            local previous = words[text]
+            if not previous or penalty < previous.penalty or (penalty == previous.penalty
+                and (weight > previous.weight or (weight == previous.weight and preedit < previous.preedit))) then
+                words[text] = {text = text, weight = weight, preedit = preedit, penalty = penalty}
             end
         end
     end
 
-    local function visit(node, last, preedit, penalty)
+    local function visit(data, node, last, preedit, penalty)
         if tail then
             if last == tail.start then
                 local display = preedit == "" and tail.prefix or preedit .. " " .. tail.prefix
                 for _, entry in pairs(tail.entries) do
-                    local tones = node[entry.spelling]
-                    if tones and tones[entry.tone] then
-                        add_words(tones[entry.tone], tail.finish, display, penalty)
-                    end
+                    local child_data, child = dictionary_reader.child(root, data, node, entry.id)
+                    if child then add_words(child_data, child, tail.finish, display, penalty) end
                 end
                 return
             end
-        elseif last > stable then
-            add_words(node, last, preedit, penalty)
+        elseif data and last > stable then
+            add_words(data, node, last, preedit, penalty)
         end
         for _, syllable in ipairs(options[last + 1] or {}) do
             local display = preedit == "" and syllable.display or preedit .. " " .. syllable.display
             for _, entry in ipairs(syllable.entries) do
-                local tones = node[entry.spelling]
-                if tones and tones[entry.tone] then
-                    visit(tones[entry.tone], syllable.last, display, penalty + entry.penalty)
+                local child_data, child = dictionary_reader.child(root, data, node, entry.id)
+                if child then
+                    visit(child_data, child, syllable.last, display, penalty + entry.penalty)
                 end
             end
         end
     end
 
-    visit(root, start - 1, "", 0)
+    visit(nil, nil, start - 1, "", 0)
     local edges = {}
     for last, words in pairs(matches) do
         local entries = {}
@@ -260,8 +220,17 @@ local function score_edge(state, edge, resources)
     return score, match_state, reward, a, b, c, d, count
 end
 
-local function decode(input, resources, history, track_prefixes, cached, live_learning)
+-- Long inputs can read and evict several model pages within one translation.
+-- Leave the host GC policy intact and reclaim discarded pages between beams.
+local function reclaim_decode_heap(env)
+    if collectgarbage("count") <= (env.decode_heap_threshold or decode_heap_threshold_kib) then return end
+    collectgarbage("collect")
+    env.decode_heap_threshold = math.max(decode_heap_threshold_kib, collectgarbage("count") + decode_heap_growth_kib)
+end
+
+local function decode(input, resources, history, track_prefixes, env)
     local root, model = resources.dictionary, resources.model
+    local cached, live_learning = env.decode_cache, env.learning
     local learning_index = live_learning and live_learning.store.index
     local learning_raw = learning_index and #learning_index.codes > 0 and input:lower()
     local track_paths = track_prefixes or live_learning
@@ -327,6 +296,7 @@ local function decode(input, resources, history, track_prefixes, cached, live_le
                 -- Limit partial paths at each input boundary before scoring their continuations.
                 local edges = word_edges(root, options, last + 1, stable)
                 for index = 1, math.min(beam_width, #beam) do
+                    reclaim_decode_heap(env)
                     local state = beam[index]
                     for _, edge in ipairs(edges) do
                         local score, match_state, reward, a, b, c, d, count = score_edge(state, edge, resources)
@@ -431,16 +401,15 @@ end
 local function prefix_completions(dictionary, matches)
     local best = {}
     for _, match in pairs(matches) do
-        local tones = dictionary[match.spelling]
-        local node = tones and tones[match.tone]
-        for _, word in ipairs(node and node.words or {}) do
-            if word.text:match("^" .. utf8_char .. "$") then
-                local entry = best[word.text]
+        local data, node = dictionary_reader.child(dictionary, nil, nil, match.id)
+        for text, weight in dictionary_reader.words(data, node) do
+            if text:match("^" .. utf8_char .. "$") then
+                local entry = best[text]
                 local tone = match.tone
                 local reading = show_syllable(match.spelling, tone >= 1 and tone <= 4 and tone or nil)
-                if not entry or word.weight > entry.weight
-                    or (word.weight == entry.weight and reading < entry.reading) then
-                    best[word.text] = {text = word.text, weight = word.weight, reading = reading}
+                if not entry or weight > entry.weight
+                    or (weight == entry.weight and reading < entry.reading) then
+                    best[text] = {text = text, weight = weight, reading = reading}
                 end
             end
         end
@@ -454,7 +423,7 @@ local function prefix_completions(dictionary, matches)
     return entries
 end
 
-local function complete_tail(input, consumed, snapshot, resources)
+local function complete_tail(input, consumed, snapshot, resources, env)
     local prefix = input:sub(consumed + 1)
     local entries = resources.prefixes[prefix]
     if consumed == 0 or not entries then return end
@@ -472,6 +441,7 @@ local function complete_tail(input, consumed, snapshot, resources)
         if beam then
             local edges = word_edges(resources.dictionary, options, position + 1, consumed, tail)
             for index = 1, math.min(beam_width, #beam) do
+                reclaim_decode_heap(env)
                 local state = beam[index]
                 for _, edge in ipairs(edges) do
                     local score, _, reward, a, b, c, d, count = score_edge(state, edge, resources)
@@ -499,7 +469,10 @@ local function complete_tail(input, consumed, snapshot, resources)
     if #candidates > 0 then return candidates end
 end
 
-local resources_by_spelling, lexicons_by_directory = {}, {}
+-- Reuse spelling tables while a translator holds them. The shared dictionary
+-- and model stay warm when switching between pinyin schemas.
+local resources_by_spelling = setmetatable({}, { __mode = "v" })
+local lexicons_by_directory = {}
 
 local function learn_submission(env, ctx)
     local menu = env.learning_menu
@@ -560,9 +533,9 @@ function M.init(env)
     if not resources then
         local lexicon = lexicons_by_directory[directory_key]
         if not lexicon then
-            local dictionary, syllables, max_word_syllables = load_dictionary(user_dir .. "/pinyin.dict.yaml")
+            local dictionary, syllables, max_word_syllables = dictionary_reader.load(user_dir .. "/pinyin.dict.yaml")
             if not dictionary and shared_dir ~= user_dir then
-                dictionary, syllables, max_word_syllables = load_dictionary(shared_dir .. "/pinyin.dict.yaml")
+                dictionary, syllables, max_word_syllables = dictionary_reader.load(shared_dir .. "/pinyin.dict.yaml")
             end
             if not dictionary then
                 log.error("pinyin_sentence: cannot load pinyin.dict.yaml")
@@ -575,7 +548,10 @@ function M.init(env)
             lexicons_by_directory[directory_key] = lexicon
         end
         if not lexicon.model then
-            local model, err = reader.try_load()
+            local model, err = reader.try_load({
+                page_bytes = 4 * 1024 * 1024, index_pages = 32,
+                context_entries = 4096, logp_entries = 8192,
+            })
             if not model then log.warning("pinyin_sentence: " .. err) end
             lexicon.model = model
         end
@@ -586,8 +562,6 @@ function M.init(env)
             delimiters = delimiters, finals = finals,
             max_word_span = (max_code_length + 1) * lexicon.max_word_syllables, model = lexicon.model,
         }
-        -- Keep successful loads for the life of the Lua module. Reopening a
-        -- session must not repeat model and dictionary loading on a key event.
         if lexicon.model then resources_by_spelling[key] = resources end
     end
     env.resources = resources
@@ -611,6 +585,7 @@ function M.init(env)
         if context.input == "" then
             env.decode_cache = nil
             env.learning_menu = nil
+            env.decode_heap_threshold = nil
             env.early_input, env.early_evidence, env.early_result = nil, nil, nil
         end
     end)
@@ -629,12 +604,12 @@ function M.func(input, segment, env)
     local whole_input = context and segment.start == 0 and context.input == input
     local history = segment.start == 0 and context and context:get_property(history_property)
     local track_prefixes = whole_input and resources.model and context:get_option(early_commit_option)
-    local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env.decode_cache, env.learning)
+    local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env)
     env.decode_cache = snapshot
     local exact_consumed = consumed
     if consumed < #input then
         if snapshot.tail_candidates == nil then
-            snapshot.tail_candidates = complete_tail(input, consumed, snapshot, resources) or false
+            snapshot.tail_candidates = complete_tail(input, consumed, snapshot, resources, env) or false
         end
         if snapshot.tail_candidates then
             candidates, consumed = snapshot.tail_candidates, #input
@@ -663,6 +638,7 @@ function M.func(input, segment, env)
     if resources.prefixes[input] and (#input == 1 or #candidates == 0) then
         completions = prefix_completions(resources.dictionary, resources.prefixes[input])
     end
+    reclaim_decode_heap(env)
     -- An unmatched tail stays in the composition. A pending tone belongs to its syllable.
     if (#candidates == 0 and (not completions or #completions == 0))
         or contains(resources.finals, input:sub(consumed + 1, consumed + 1)) then
