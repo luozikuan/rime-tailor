@@ -15,6 +15,7 @@ local decode_heap_growth_kib = 4 * 1024
 local early_commit_option = "pinyin_sentence_early_commit"
 local proposal_property = "pinyin_sentence_early_proposal"
 local history_property = "pinyin_sentence_history"
+local syllables_property = "pinyin_sentence_syllables"
 local utf8_char = "[\0-\127\194-\244][\128-\191]*"
 local early_strong_share = 0.995
 local early_stable_share = 0.98
@@ -639,9 +640,19 @@ function M.func(input, segment, env)
         completions = prefix_completions(resources.dictionary, resources.prefixes[input])
     end
     reclaim_decode_heap(env)
+    local raw_only = (#candidates == 0 and (not completions or #completions == 0))
+        or contains(resources.finals, input:sub(consumed + 1, consumed + 1))
+    if whole_input then
+        local spellings = { input }
+        if not raw_only then
+            for i = 1, math.min(homophone_limit, #candidates) do
+                spellings[i + 1] = candidates[i].preedit
+            end
+        end
+        context:set_property(syllables_property, table.concat(spellings, "\t"))
+    end
     -- An unmatched tail stays in the composition. A pending tone belongs to its syllable.
-    if (#candidates == 0 and (not completions or #completions == 0))
-        or contains(resources.finals, input:sub(consumed + 1, consumed + 1)) then
+    if raw_only then
         -- Some hosts clear a composition that has no candidate, even for
         -- a valid unfinished spelling such as "n" before "ni".
         yield(Candidate("pinyin_sentence_raw", segment.start, segment._end, input, ""))
@@ -669,6 +680,42 @@ end
 
 M.processor = {}
 
+local function update_navigation(env, input, caret)
+    local navigation = env.navigation
+    if not navigation or navigation.input == input then return end
+
+    local previous = navigation.input
+    local delta = #input - #previous
+    for i, stop in ipairs(navigation.stops) do
+        -- tone_fallback removes the previous tone before the speller inserts
+        -- its replacement. Both updates must preserve the remaining stops.
+        local removed = delta == -1 and contains(env.finals, previous:sub(stop, stop))
+            and caret == stop - 1 and previous:sub(1, stop - 1) .. previous:sub(stop + 1) == input
+        local inserted = delta == 1 and contains(env.finals, input:sub(stop + 1, stop + 1))
+            and caret == stop + 1 and input:sub(1, stop) .. input:sub(stop + 2) == previous
+        if removed or inserted then
+            for j = i, #navigation.stops do
+                navigation.stops[j] = navigation.stops[j] + delta
+            end
+            navigation.input = input
+            navigation.tone_stop = inserted and caret or nil
+            return
+        end
+    end
+    env.navigation = nil
+end
+
+local function sync_navigation_cursor(context, env)
+    local show = env.navigation and context.caret_pos < #context.input
+    if show and not context:get_option("soft_cursor") then
+        env.owns_soft_cursor = true
+        context:set_option("soft_cursor", true)
+    elseif not show and env.owns_soft_cursor then
+        env.owns_soft_cursor = nil
+        context:set_option("soft_cursor", false)
+    end
+end
+
 function M.processor.init(env)
     local context = env.engine.context
     local config = env.engine.schema.config
@@ -676,22 +723,95 @@ function M.processor.init(env)
     env.delimiters = config:get_string("speller/delimiter") or " '"
     env.alphabet = config:get_string("speller/alphabet") or "abcdefghijklmnopqrstuvwxyz"
     env.update_connection = context.update_notifier:connect(function(ctx)
+        update_navigation(env, ctx.input, ctx.caret_pos)
+        sync_navigation_cursor(ctx, env)
         if ctx.input == "" then
             env.edited = false
             ctx:set_property(history_property, "")
             ctx:set_property(proposal_property, "")
+            ctx:set_property(syllables_property, "")
         end
     end)
+end
+
+local function syllable_stops(context, env, input)
+    local spellings = context:get_property(syllables_property) or ""
+    local raw, entries = spellings:match("^([^\t]+)\t(.+)$")
+    if raw ~= input or context.composition:empty() then return end
+    local segment = context.composition:back()
+    local selected = context:get_selected_candidate()
+    if not selected or selected.type ~= "pinyin_sentence" or segment.start ~= 0 then return end
+
+    local i, preedit = 0, nil
+    for spelling in entries:gmatch("[^\t]+") do
+        if i == segment.selected_index then preedit = spelling; break end
+        i = i + 1
+    end
+    if not preedit then return end
+
+    -- The model's unformatted spelling uses the original bytes. Display
+    -- spaces and tone marks may have different offsets.
+    local position, stops = 0, {0}
+    for syllable in preedit:gmatch("%S+") do
+        while contains(env.delimiters, input:sub(position + 1, position + 1)) do
+            position = position + 1
+        end
+        if input:sub(position + 1, position + #syllable) ~= syllable then return end
+        position = position + #syllable
+        stops[#stops + 1] = position
+    end
+    if position < #input then stops[#stops + 1] = #input end
+    return stops
+end
+
+local function jump_syllable(context, env, input, left)
+    local caret = context.caret_pos
+    local navigation = env.navigation
+    if caret == #input or not navigation then
+        local stops = syllable_stops(context, env, input)
+        if not stops then return false end
+        navigation = { input = input, stops = stops }
+        env.navigation = navigation
+    end
+
+    -- The first right movement after adding a tone finishes that syllable.
+    -- Rime already places its raw caret after the tone when inserting it.
+    local tone_stop = navigation.tone_stop
+    navigation.tone_stop = nil
+    local destination = left and 0 or #input
+    if not left and tone_stop == caret then
+        destination = caret
+    else
+        for _, stop in ipairs(navigation.stops) do
+            if left then
+                if stop >= caret then break end
+                destination = stop
+            elseif stop > caret then
+                destination = stop
+                break
+            end
+        end
+    end
+    env.edited = true
+    if destination ~= caret then context.caret_pos = destination end
+    sync_navigation_cursor(context, env)
+    return true
 end
 
 function M.processor.func(key, env)
     if key:release() then return 2 end
     local context = env.engine.context
-    if not context:get_option(early_commit_option) or context:get_option("ascii_mode") then return 2 end
+    if context:get_option("ascii_mode") then return 2 end
     local input = context.input
     if input == "" then return 2 end
 
     local code = key.keycode
+    if key:ctrl() and not key:shift() and not key:alt() and not key:super()
+        and (code == 0xff51 or code == 0xff53) and jump_syllable(context, env, input, code == 0xff51) then
+        return 1
+    end
+    if not context:get_option(early_commit_option) then return 2 end
+
     local letter = code >= 32 and code <= 126 and string.char(code) or ""
     if key:ctrl() or key:alt() or key:super() then
         env.edited = true
@@ -721,6 +841,8 @@ end
 
 function M.processor.fini(env)
     env.update_connection:disconnect()
+    env.navigation = nil
+    sync_navigation_cursor(env.engine.context, env)
 end
 
 return M

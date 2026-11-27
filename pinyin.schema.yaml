@@ -75,11 +75,11 @@ pinyin_sentence:
   candidate_learning: true
 
 key_binder:
-  import_preset: default
   bindings:
-    # 使用 tab 在不同音节之间跳转
-    - { when: has_menu, accept: "Tab", send: "Control+Right" }
-    - { when: composing, accept: "Tab", send: "Control+Right" }
+    - { when: has_menu, accept: Tab, send: Down }
+    - { when: has_menu, accept: Shift+Tab, send: Up }
+    - { when: paging, accept: minus, send: Page_Up }
+    - { when: has_menu, accept: equal, send: Page_Down }
 
 recognizer:
   import_preset: default
