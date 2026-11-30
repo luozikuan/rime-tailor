@@ -3,6 +3,8 @@
 
 __include: pinyin.schema:/
 __patch:
+  engine/translators/@2: null
+  pinyin_sentence/candidate_limit: null
   translator/dictionary: null
 
 schema:

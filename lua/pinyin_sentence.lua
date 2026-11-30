@@ -515,6 +515,10 @@ function M.init(env)
     local user_dir = rime_api.get_user_data_dir()
     local shared_dir = rime_api.get_shared_data_dir()
     local config = env.engine.schema.config
+    local candidate_limit = config:get_int("pinyin_sentence/candidate_limit")
+    if candidate_limit then
+        env.candidate_limit = math.max(1, math.min(candidate_limit, homophone_limit))
+    end
     local algebra = config:get_list("speller/algebra")
     local rules = default_algebra
     if algebra then
@@ -635,8 +639,10 @@ function M.func(input, segment, env)
         local prefix = env.early_result
         context:set_property(proposal_property, prefix and (input .. "\t" .. prefix.raw_length .. "\t" .. prefix.text) or "")
     end
+    local candidate_limit = env.candidate_limit or homophone_limit
     local completions
-    if resources.prefixes[input] and (#input == 1 or #candidates == 0) then
+    -- In the combined menu, script_translator supplies spelling completions.
+    if not env.candidate_limit and resources.prefixes[input] and (#input == 1 or #candidates == 0) then
         completions = prefix_completions(resources.dictionary, resources.prefixes[input])
     end
     reclaim_decode_heap(env)
@@ -645,7 +651,7 @@ function M.func(input, segment, env)
     if whole_input then
         local spellings = { input }
         if not raw_only then
-            for i = 1, math.min(homophone_limit, #candidates) do
+            for i = 1, math.min(candidate_limit, #candidates) do
                 spellings[i + 1] = candidates[i].preedit
             end
         end
@@ -655,14 +661,18 @@ function M.func(input, segment, env)
     if raw_only then
         -- Some hosts clear a composition that has no candidate, even for
         -- a valid unfinished spelling such as "n" before "ni".
-        yield(Candidate("pinyin_sentence_raw", segment.start, segment._end, input, ""))
+        local candidate = Candidate("pinyin_sentence_raw", segment.start, segment._end, input, "")
+        -- Keep the raw fallback behind dictionary candidates.
+        if env.candidate_limit then candidate.quality = -1000 end
+        yield(candidate)
         return
     end
-    local count = math.min(homophone_limit, #candidates)
+    local count = math.min(candidate_limit, #candidates)
     local seen = completions and {}
     for index = 1, count do
         local entry = candidates[index]
         local candidate = Candidate("pinyin_sentence", segment.start, segment.start + consumed, entry.text, "")
+        if env.candidate_limit then candidate.quality = 1000 end
         candidate.preedit = env.preedit_formatter and env.preedit_formatter:apply(entry.preedit, true) or entry.preedit
         if seen then seen[entry.text] = true end
         yield(candidate)

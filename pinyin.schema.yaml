@@ -37,6 +37,7 @@ engine:
   translators:
     - punct_translator
     - lua_translator@*pinyin_sentence
+    - script_translator
   filters:
     - uniquifier
 
@@ -62,7 +63,7 @@ preedit_format_全拼:
     - xform/eh/ê/
 
 translator:
-  # 供虎整句的拼音反查生成词典和拼写索引。
+  # 词典和拼写索引同时供全拼候选和虎整句的拼音反查使用。
   dictionary: pinyin
   preedit_format:
     __patch:
@@ -71,6 +72,8 @@ translator:
       - common.yaml:/translator/preedit_show_tone
 
 pinyin_sentence:
+  # 先显示三条整句，再接拼音词典候选。
+  candidate_limit: 3
   # 提交非首选整句时，记录纠正片段并调整后续候选排序。
   candidate_learning: true
 
