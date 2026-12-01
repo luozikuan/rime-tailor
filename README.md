@@ -17,6 +17,8 @@
 1. 开头使用 ` 键拼音反查，反查时支持将 7890 作为声调输入
 
 ## 拼音
+全拼、小鹤双拼、九键、西戈码和乱序 17 键都可以单独使用拼音词库。载入方案时，如果用户目录和共享目录下的 `models/sentence-fivegram-mobile.bin` 都不存在或无法加载，拼音会自动使用词库候选。装好模型并重新载入输入法后，拼音会恢复模型整句候选。虎整句仍然需要模型。
+
 和地球拼音一样使用 CC-CEDICT 词库整理成简体字的带声调版本，可使用声调来降低重码率，使用了万象方案中的词频。
 - 地球拼音链接：https://github.com/rime/rime-terra-pinyin
 - CC-CEDICT 词库链接：https://www.mdbg.net/chinese/dictionary?page=cedict

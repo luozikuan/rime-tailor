@@ -22,9 +22,9 @@ function M.new(performance)
         assert(magic=="TCSKNM03","unsupported sentence model; install the Q8 fivegram")
         return fivegram.load(path,limits)
     end
-    function reader.try_load(limits)
+    function reader.try_load(limits, paths)
         local failures={}
-        for _,path in ipairs(reader.candidate_paths()) do
+        for _,path in ipairs(paths or reader.candidate_paths()) do
             local file=io.open(path,"rb")
             if file then
                 file:close()

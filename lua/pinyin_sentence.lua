@@ -628,27 +628,32 @@ function M.init(env)
     if not resources then
         local lexicon = lexicons_by_directory[directory_key]
         if not lexicon then
+            local model_path = "/models/sentence-fivegram-mobile.bin"
+            local paths = { user_dir .. model_path }
+            if shared_dir ~= user_dir then paths[#paths + 1] = shared_dir .. model_path end
+            local model, err = reader.try_load({
+                page_bytes = 4 * 1024 * 1024, index_pages = 32,
+                context_entries = 4096, logp_entries = 8192,
+            }, paths)
+            if not model then
+                -- script_translator supplies the dictionary candidates on its own.
+                log.info("pinyin_sentence: using dictionary only: " .. err)
+                return
+            end
             local dictionary, syllables, max_word_syllables = dictionary_reader.load(user_dir .. "/pinyin.dict.yaml")
             if not dictionary and shared_dir ~= user_dir then
                 dictionary, syllables, max_word_syllables = dictionary_reader.load(shared_dir .. "/pinyin.dict.yaml")
             end
             if not dictionary then
+                model.close()
                 log.error("pinyin_sentence: cannot load pinyin.dict.yaml")
                 return
             end
             lexicon = {
                 dictionary = dictionary, syllables = syllables, max_word_syllables = max_word_syllables,
-                supplement = supplement.load_default(),
+                supplement = supplement.load_default(), model = model,
             }
             lexicons_by_directory[directory_key] = lexicon
-        end
-        if not lexicon.model then
-            local model, err = reader.try_load({
-                page_bytes = 4 * 1024 * 1024, index_pages = 32,
-                context_entries = 4096, logp_entries = 8192,
-            })
-            if not model then log.warning("pinyin_sentence: " .. err) end
-            lexicon.model = model
         end
         local codes, prefixes, max_code_length = load_spellings(rules, lexicon.syllables, neutral_tone_aliases)
         resources = {
@@ -657,7 +662,7 @@ function M.init(env)
             delimiters = delimiters, finals = finals,
             max_word_span = (max_code_length + 1) * lexicon.max_word_syllables, model = lexicon.model,
         }
-        if lexicon.model then resources_by_spelling[key] = resources end
+        resources_by_spelling[key] = resources
     end
     env.resources = resources
     local formats = config:get_list("translator/preedit_format")
