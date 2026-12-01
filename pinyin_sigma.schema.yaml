@@ -2,10 +2,6 @@
 # encoding: utf-8
 
 __include: pinyin.schema:/
-__patch:
-  engine/translators/@2: null
-  pinyin_sentence/candidate_limit: null
-  translator/dictionary: null
 
 schema:
   schema_id: pinyin_sigma
@@ -158,6 +154,7 @@ preedit_format_西戈拼音:
     - xform/([jqxy])ü/$1u/ # j q x y 后的 ü 需要显示成 u
 
 translator:
+  prism: pinyin_sigma
   preedit_format:
     __patch:
       - preedit_format_西戈拼音

@@ -2,10 +2,6 @@
 # encoding: utf-8
 
 __include: pinyin.schema:/
-__patch:
-  engine/translators/@2: null
-  pinyin_sentence/candidate_limit: null
-  translator/dictionary: null
 
 schema:
   schema_id: pinyin_17key
@@ -88,6 +84,7 @@ pinyin_sentence:
   neutral_tone_aliases: true
 
 translator:
+  prism: pinyin_17key
   preedit_format:               # preedit_format 影响到输入框的显示和“Shift+回车”上屏的字符
     __patch:
       - common.yaml:/translator/preedit_7890_as_tone
