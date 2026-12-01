@@ -4,7 +4,9 @@
 
 从官方整句衍生，增加了拼音反查。虎整句和拼音整句共用 TCSKNM03 五阶模型。新安装时，从下方模型发布页下载 `sentence-fivegram-mobile.bin`，放到 Rime 用户目录下的 `models/` 文件夹，再重新载入输入法。
 - 官方整句：[github](https://github.com/lvyww/tiger-sentense-rime)
-- 模型链接：[github](https://github.com/luozikuan/rime-tailor/releases/tag/model)
+- 模型链接：
+  + [modelscope](https://modelscope.cn/models/luozikuan/sentence-fivegram/file/view/master/sentence-fivegram-mobile.bin)
+  + [github](https://github.com/luozikuan/rime-tailor/releases/tag/model)
 
 1. 连续输入每个单字的编码，中间不按空格
 1. 一简字至少输入两码：“我”输入 `tu`
