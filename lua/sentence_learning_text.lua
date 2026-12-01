@@ -67,6 +67,13 @@ function M.parse(data, valid, include)
     while #visible > 10000 do table.remove(visible,1) end
     return visible,seen,sequence
 end
+function M.read(path)
+    local f, err, code = io.open(path,'rb')
+    if not f then if code == 2 then return '' end; error(err or '读取自学习文件失败') end
+    local data = f:read(M.limit+1) or ''; f:close()
+    assert(#data<=M.limit,'自学习文件超过16 MiB')
+    return data
+end
 function M.open(name)
     assert(type(name)=='string' and name~='' and not name:find('[/\\:%z]') and name:sub(1,1)~='.', '无效的自学习文件名')
     assert(type(LevelDb)=='function', '缺少跨进程学习文件锁')
@@ -80,10 +87,7 @@ function M.open(name)
     local db = {path=path, guard=guard, expected=0, separate=false}
     function db:close() if self.guard then self.guard:close(); self.guard=nil end end
     function db:read()
-        local f, err, code = io.open(self.path,'rb')
-        if not f then if code == 2 then return '' end; error(err or '读取自学习文件失败') end
-        local data = f:read(M.limit+1) or ''; f:close()
-        assert(#data<=M.limit,'自学习文件超过16 MiB')
+        local data = M.read(self.path)
         self.expected=#data;self.separate=#data>0 and data:sub(-1)~='\n'
         return data
     end

@@ -355,7 +355,7 @@ function M.early_commit_contribution(score)
     return math.min(0.75, math.max(0, score or 0) * M.early_commit_maturity(score) * 0.075)
 end
 
-function M.reward(index, mode, raw, text, finish, previous, exact_only)
+function M.reward(index, mode, raw, text, finish, previous, exact_only, reading)
     local best, potential, start = previous.learning_score or 0, 0, previous
     local early_bonus = previous.learning_early_commit_bonus or 0
     if not index or #index.codes == 0 or mode == "" then return best, potential, early_bonus end
@@ -363,7 +363,12 @@ function M.reward(index, mode, raw, text, finish, previous, exact_only)
         local t, r = start and start.text_length or 0, start and start.raw_length or 0
         local fragment = text:sub(t + 1)
         if character_count(fragment) > 16 then break end
-        local code = raw:sub(r + 1, finish)
+        local code
+        if reading then
+            code = reading:sub((start and start.reading_length or 0) + 1, -2)
+        else
+            code = raw:sub(r + 1, finish)
+        end
         if not exact_only or not index.partitions or index.partitions[code] then
             local ctx = path_context(start, text, t)
             local reward = M.score(index, mode, code, fragment, ctx)
@@ -378,6 +383,13 @@ function M.reward(index, mode, raw, text, finish, previous, exact_only)
         start = start.previous
     end
     return best, potential, early_bonus
+end
+
+local function fragment_code(raw, item, first, last)
+    if item.reading_offsets then
+        return item.path.reading:sub(item.reading_offsets[first] + 1, item.reading_offsets[last] - 1)
+    end
+    return raw:sub(first + 1, last):lower()
 end
 
 local function path_boundaries(item, raw)
@@ -412,7 +424,7 @@ function M.diff(raw, before, selected, floor, mode)
         if b[last] then
             local text = selected.text:sub(b[first] + 1, b[last])
             if first >= floor and text ~= before.text:sub(a[first] + 1, a[last]) and static(text) then
-                result[#result + 1] = {time=os.time(), mode=mode, code=raw:sub(first + 1, last):lower(), text=text,
+                result[#result + 1] = {time=os.time(), mode=mode, code=fragment_code(raw, selected, first, last), text=text,
                     context=context(selected.text:sub(1, b[first])), raw_start=first, raw_end=last,
                     text_start=b[first], text_end=b[last]}
             end
@@ -438,7 +450,7 @@ local function projected_reward(index, raw, item, events, levels)
         for first = last-1, 1, -1 do
             local fragment = item.text:sub(points[first].text + 1, points[last].text)
             if #chars(fragment) > 16 then break end
-            local code = raw:sub(points[first].raw+1, points[last].raw):lower()
+            local code = fragment_code(raw, item, points[first].raw, points[last].raw)
             local ctx = context(item.text:sub(1, points[first].text))
             best[last] = math.max(best[last], best[first] + M.projected_score(index,events[1].mode,code,fragment,ctx,events,levels))
         end
@@ -538,7 +550,7 @@ function M.selection_events(raw, before, selected, floor, mode, index, supplemen
     local result = M.diff(raw, before, selected, floor, mode)
     if #result == 0 then return result end
     local function make(rs, re, ts, te)
-        return {time=os.time(), mode=mode, code=raw:sub(rs + 1, re):lower(),
+        return {time=os.time(), mode=mode, code=fragment_code(raw, selected, rs, re),
             text=selected.text:sub(ts + 1, te), context=context(selected.text:sub(1, ts)),
             raw_start=rs, raw_end=re, text_start=ts, text_end=te}
     end
@@ -610,6 +622,10 @@ function M.selection_events(raw, before, selected, floor, mode, index, supplemen
 end
 
 local text_store = require("sentence_learning_text")
+function M.read_journal(path)
+    return text_store.parse(text_store.read(path), valid_event)
+end
+
 local stores = {}
 -- Injectable storage boundary for isolated tests. Production is the readable
 -- file plus an exclusive process lock, not an opaque event database.

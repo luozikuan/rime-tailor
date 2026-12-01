@@ -16,6 +16,8 @@ local early_commit_option = "pinyin_sentence_early_commit"
 local proposal_property = "pinyin_sentence_early_proposal"
 local history_property = "pinyin_sentence_history"
 local syllables_property = "pinyin_sentence_syllables"
+local shared_learning_name = "pinyin-learning"
+local shared_learning_mode = "拼音整句|音节版=1"
 local utf8_char = "[\0-\127\194-\244][\128-\191]*"
 local early_strong_share = 0.995
 local early_stable_share = 0.98
@@ -128,49 +130,53 @@ local function syllable_options(input, start, resources)
     return options
 end
 
-local function word_edges(root, options, start, stable, tail)
+local function word_edges(root, options, start, stable, tail, target)
     local matches = {}
 
-    local function add_words(data, node, last, preedit, penalty)
+    local function add_words(data, node, last, preedit, reading, penalty)
         for text, weight in dictionary_reader.words(data, node) do
+            if target and target:sub(1, #text) ~= text then goto continue end
             local words = matches[last]
             if not words then
                 words = {}
                 matches[last] = words
             end
-            local previous = words[text]
+            local key = target and (text .. "\0" .. reading) or text
+            local previous = words[key]
             if not previous or penalty < previous.penalty or (penalty == previous.penalty
-                and (weight > previous.weight or (weight == previous.weight and preedit < previous.preedit))) then
-                words[text] = {text = text, weight = weight, preedit = preedit, penalty = penalty}
+                and (weight > previous.weight or (weight == previous.weight and (preedit < previous.preedit
+                    or (preedit == previous.preedit and reading < previous.reading))))) then
+                words[key] = {text = text, weight = weight, preedit = preedit, reading = reading, penalty = penalty}
             end
+            ::continue::
         end
     end
 
-    local function visit(data, node, last, preedit, penalty)
+    local function visit(data, node, last, preedit, reading, penalty)
         if tail then
             if last == tail.start then
                 local display = preedit == "" and tail.prefix or preedit .. " " .. tail.prefix
                 for _, entry in pairs(tail.entries) do
                     local child_data, child = dictionary_reader.child(root, data, node, entry.id)
-                    if child then add_words(child_data, child, tail.finish, display, penalty) end
+                    if child then add_words(child_data, child, tail.finish, display, reading .. entry.spelling .. "'", penalty) end
                 end
                 return
             end
         elseif data and last > stable then
-            add_words(data, node, last, preedit, penalty)
+            add_words(data, node, last, preedit, reading, penalty)
         end
         for _, syllable in ipairs(options[last + 1] or {}) do
             local display = preedit == "" and syllable.display or preedit .. " " .. syllable.display
             for _, entry in ipairs(syllable.entries) do
                 local child_data, child = dictionary_reader.child(root, data, node, entry.id)
                 if child then
-                    visit(child_data, child, syllable.last, display, penalty + entry.penalty)
+                    visit(child_data, child, syllable.last, display, reading .. entry.spelling .. "'", penalty + entry.penalty)
                 end
             end
         end
     end
 
-    visit(nil, nil, start - 1, "", 0)
+    visit(nil, nil, start - 1, "", "", 0)
     local edges = {}
     for last, words in pairs(matches) do
         local entries = {}
@@ -180,14 +186,14 @@ local function word_edges(root, options, start, stable, tail)
             if a.weight == b.weight then return a.text < b.text end
             return a.weight > b.weight
         end)
-        for index = 1, math.min(homophone_limit, #entries) do
+        for index = 1, target and #entries or math.min(homophone_limit, #entries) do
             local entry = entries[index]
             local chars = {}
             for char in entry.text:gmatch(utf8_char) do
                 chars[#chars + 1] = char
             end
             edges[#edges + 1] = {
-                last = last, text = entry.text, chars = chars, preedit = entry.preedit,
+                last = last, text = entry.text, chars = chars, preedit = entry.preedit, reading = entry.reading,
                 abbreviated = entry.penalty > 0,
                 prior = 0.35 * math.log((1 + entry.weight) / (1 + entries[1].weight)) - 1 - 4 * entry.penalty,
             }
@@ -233,7 +239,7 @@ local function decode(input, resources, history, track_prefixes, env)
     local root, model = resources.dictionary, resources.model
     local cached, live_learning = env.decode_cache, env.learning
     local learning_index = live_learning and live_learning.store.index
-    local learning_raw = learning_index and #learning_index.codes > 0 and input:lower()
+    local has_learning = learning_index and #learning_index.codes > 0
     local track_paths = track_prefixes or live_learning
     local stable = -1
     if cached and cached.history == history and cached.track_prefixes == track_prefixes
@@ -258,7 +264,7 @@ local function decode(input, resources, history, track_prefixes, env)
     end
 
     local start = {
-        text = "", preedit = "", score = 0, match_state = 1, reward = 0,
+        text = "", preedit = "", reading = "", score = 0, match_state = 1, reward = 0,
         a = model and model.bos_id, b = 0, c = 0, d = 0, count = 1,
     }
     if history then
@@ -302,10 +308,11 @@ local function decode(input, resources, history, track_prefixes, env)
                     for _, edge in ipairs(edges) do
                         local score, match_state, reward, a, b, c, d, count = score_edge(state, edge, resources)
                         local text = state.text .. edge.text
+                        local reading = live_learning and (state.reading .. edge.reading)
                         local learned = 0
-                        if learning_raw then
-                            learned = learning.reward(learning_index, live_learning.mode, learning_raw,
-                                text, edge.last, state, true)
+                        if has_learning then
+                            learned = learning.reward(learning_index, live_learning.mode, input,
+                                text, edge.last, state, true, reading)
                             score = score + learned - (state.learning_score or 0)
                         end
                         local next_states = states[edge.last] or {}
@@ -318,6 +325,7 @@ local function decode(input, resources, history, track_prefixes, env)
                                     text = text, preedit = preedit, score = score, a = a, b = b, c = c, d = d, count = count,
                                     match_state = match_state, reward = reward,
                                     raw_length = edge.last, text_length = #text,
+                                    reading = reading, reading_length = reading and #reading,
                                     previous = track_paths and state or nil, learning_score = learned,
                                     abbreviated = state.abbreviated or edge.abbreviated,
                                 }
@@ -475,6 +483,93 @@ end
 local resources_by_spelling = setmetatable({}, { __mode = "v" })
 local lexicons_by_directory = {}
 
+local function spelling_config(config)
+    local algebra = config:get_list("speller/algebra")
+    local rules = default_algebra
+    if algebra then
+        rules = {}
+        for index = 0, algebra.size - 1 do
+            rules[#rules + 1] = algebra:get_value_at(index).value
+        end
+    end
+    local delimiters = config:get_string("speller/delimiter") or " '"
+    local finals = config:get_string("speller/finals") or ""
+    local aliases = config:get_bool("pinyin_sentence/neutral_tone_aliases")
+    local spelling = table.concat({delimiters, finals, aliases and "1" or "0",
+        table.concat(rules, "\0")}, "\0")
+    return spelling, rules, delimiters, finals, aliases
+end
+
+local function recover_reading(event, resources)
+    local options, memo = {}, {}
+    for pos = 1, #event.code do
+        options[pos] = syllable_options(event.code, pos, resources)
+    end
+    -- Return a reading, false for no match, or true for multiple readings.
+    local function search(raw, text)
+        if raw == #event.code or text == #event.text then
+            return (raw == #event.code and text == #event.text) and "" or false
+        end
+        local key = raw * (#event.text + 1) + text
+        if memo[key] ~= nil then return memo[key] end
+        local reading = false
+        for _, edge in ipairs(word_edges(resources.dictionary, options, raw + 1, raw, nil, event.text:sub(text + 1))) do
+            local suffix = search(edge.last, text + #edge.text)
+            if suffix == true or (suffix and reading and edge.reading .. suffix ~= reading) then
+                reading = true
+                break
+            end
+            if suffix then reading = edge.reading .. suffix end
+        end
+        memo[key] = reading
+        return reading
+    end
+    local reading = search(0, 0)
+    return type(reading) == "string" and reading:sub(1, -2) or nil
+end
+
+local function import_legacy_learning(store, user_dir, lexicon, schema)
+    store.pinyin_imports = store.pinyin_imports or {}
+    for _, id in ipairs({"pinyin", "pinyin_flypy", "pinyin_17key", "pinyin_sigma", "t9"}) do
+        if store.pinyin_imports[id] then goto continue end
+        local name = "pinyin-learning-" .. id
+        local ok, events = pcall(learning.read_journal, user_dir .. "/" .. name .. ".txt")
+        if not ok then
+            log.warning("pinyin_sentence: " .. events)
+            goto continue
+        end
+        if #events > 0 then
+            local config = (id == schema.schema_id and schema or Schema(id)).config
+            if config:get_string("schema/schema_id") ~= id then goto continue end
+            local spelling, rules, delimiters, finals, aliases = spelling_config(config)
+            local mode = "拼音整句|规则版本=" .. learning.hash(spelling)
+            local codes, _, max_length = load_spellings(rules, lexicon.syllables, aliases)
+            local resources = {dictionary = lexicon.dictionary, codes = codes, max_code_length = max_length,
+                delimiters = delimiters, finals = finals}
+            local imports = {}
+            for _, event in ipairs(events) do
+                local import_id = name .. "-" .. learning.hash(event.id)
+                if event.mode == mode and not store.seen[import_id] then
+                    local reading = recover_reading(event, resources)
+                    if reading and #reading <= 128 then
+                        event.id, event.mode, event.code = import_id, shared_learning_mode, reading
+                        imports[#imports + 1] = event
+                    end
+                end
+            end
+            if #imports > 0 then
+                learning.confirm(store, imports)
+                if not store.seen[imports[#imports].id] then
+                    if store.error then log.warning("pinyin_sentence: " .. store.error) end
+                    goto continue
+                end
+            end
+        end
+        store.pinyin_imports[id] = true
+        ::continue::
+    end
+end
+
 local function learn_submission(env, ctx)
     local menu = env.learning_menu
     env.learning_menu = nil
@@ -489,8 +584,14 @@ local function learn_submission(env, ctx)
     if first.text == candidate.text then return end
     local live = env.learning
     local function with_path(entry)
+        local path = entry.path or entry
+        local offsets, node = {[0] = 0}, path
+        while node and node.raw_length do
+            offsets[node.raw_length] = node.reading_length
+            node = node.previous
+        end
         return { text = entry.text, score = entry.score, learning_score = entry.learning_score,
-            path = entry.path or entry }
+            path = path, reading_offsets = offsets }
     end
     for i = 2, math.min(homophone_limit, #candidates) do
         local entry = candidates[i]
@@ -520,20 +621,8 @@ function M.init(env)
     if candidate_limit then
         env.candidate_limit = math.max(1, math.min(candidate_limit, homophone_limit))
     end
-    local algebra = config:get_list("speller/algebra")
-    local rules = default_algebra
-    if algebra then
-        rules = {}
-        for index = 0, algebra.size - 1 do
-            rules[#rules + 1] = algebra:get_value_at(index).value
-        end
-    end
-    local delimiters = config:get_string("speller/delimiter") or " '"
-    local finals = config:get_string("speller/finals") or ""
-    local neutral_tone_aliases = config:get_bool("pinyin_sentence/neutral_tone_aliases")
+    local spelling, rules, delimiters, finals, neutral_tone_aliases = spelling_config(config)
     local directory_key = user_dir .. "\0" .. shared_dir
-    local spelling = table.concat({delimiters, finals, neutral_tone_aliases and "1" or "0",
-        table.concat(rules, "\0")}, "\0")
     local key = directory_key .. "\0" .. spelling
     local resources = resources_by_spelling[key]
     if not resources then
@@ -575,13 +664,10 @@ function M.init(env)
     if formats then env.preedit_formatter = Projection(formats) end
     local context = env.engine.context
     if config:get_bool("pinyin_sentence/candidate_learning") ~= false and context.commit_notifier then
-        local schema_id = env.engine.schema.schema_id or "pinyin"
-        local name = "pinyin-learning-" .. schema_id:gsub("[^%w_-]", function(c)
-            return string.format("%%%02X", c:byte())
-        end)
-        local store = learning.open(name)
+        local store = learning.open(shared_learning_name)
         if store.db then
-            env.learning = { store = store, mode = "拼音整句|规则版本=" .. learning.hash(spelling) }
+            import_legacy_learning(store, user_dir, lexicons_by_directory[directory_key], env.engine.schema)
+            env.learning = { store = store, mode = shared_learning_mode }
             env.commit_connection = context.commit_notifier:connect(function(ctx) learn_submission(env, ctx) end)
         else
             log.warning("pinyin_sentence: " .. store.error)
