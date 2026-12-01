@@ -515,6 +515,7 @@ function M.init(env)
     local user_dir = rime_api.get_user_data_dir()
     local shared_dir = rime_api.get_shared_data_dir()
     local config = env.engine.schema.config
+    env.enable_completion = config:get_bool("translator/enable_completion") ~= false
     local candidate_limit = config:get_int("pinyin_sentence/candidate_limit")
     if candidate_limit then
         env.candidate_limit = math.max(1, math.min(candidate_limit, homophone_limit))
@@ -612,7 +613,7 @@ function M.func(input, segment, env)
     local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env)
     env.decode_cache = snapshot
     local exact_consumed = consumed
-    if consumed < #input then
+    if env.enable_completion and consumed < #input then
         if snapshot.tail_candidates == nil then
             snapshot.tail_candidates = complete_tail(input, consumed, snapshot, resources, env) or false
         end
@@ -642,7 +643,8 @@ function M.func(input, segment, env)
     local candidate_limit = env.candidate_limit or homophone_limit
     local completions
     -- In the combined menu, script_translator supplies spelling completions.
-    if not env.candidate_limit and resources.prefixes[input] and (#input == 1 or #candidates == 0) then
+    if env.enable_completion and not env.candidate_limit and resources.prefixes[input]
+        and (#input == 1 or #candidates == 0) then
         completions = prefix_completions(resources.dictionary, resources.prefixes[input])
     end
     reclaim_decode_heap(env)

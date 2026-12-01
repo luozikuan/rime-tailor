@@ -17,15 +17,10 @@ schema:
 speller:
   algebra:
     - xform/^r5$/er5/
-    # 省略聲調
-    - derive/^([a-z]+)[0-5]$/$1/
-    - derive/([dtngkhrzcs])o(u|ng)$/$1o/
-    - derive/ong$/on/
-    - 'erase/^.*5$/'
     # 小鹤双拼符號
     - derive/^ng(\d)$/eng$1/
     - xform/^n(\d)/en$1/
-    - xform/^m(\d)(;.*)/me$1$2/
+    - xform/^m(\d)$/me$1/
     - derive/^([jqxy])u(\d)$/$1v$2/
     - derive/^([aoe])([ioun])(\d)$/$1$1$2$3/
     - xform/^([aoe])(ng)?(\d)$/$1$1$2$3/
@@ -56,9 +51,11 @@ speller:
     - xform/ui(\d)$/Ⓥ$1/
     - xform/in(\d)$/Ⓑ$1/
     - xlit/ⓆⓌⓇⓉⓎⓊⒾⓄⓅⓈⒹⒻⒼⒽⒿⓀⓁⓏⓍⒸⓋⒷⓃⓂ/qwrtyuiopsdfghjklzxcvbnm/
-    - xform/^(aj|ac|ad|ew|ef|oz)(\d?)$//
-    - derive/^(..)(\d)$/$1/
-    - derive/^(.).+(\d)$/$1$2/
+    - xform/^(aj|ac|ad|ew|ef|oz)\d$//
+    # 先完成双拼转换，再派生不带声调的两键编码。
+    - xform/^(?![a-z]{2}[0-5]$).+$//
+    - derive/^([a-z]{2})[0-5]$/$1/
+    - xform/^.*[05]$//
     # 符號標調
     - 'xlit 1234 7890'
 
