@@ -16,6 +16,7 @@ schema:
     形码证据和紧凑词先验仅重排现有候选，不进入自动上屏置信度。
   dependencies:
     - pinyin
+    - tiger_spelling
 
 switches:
   - name: ascii_mode

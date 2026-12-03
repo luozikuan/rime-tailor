@@ -4112,6 +4112,36 @@ local function processor(key_event, env)
     return 2
 end
 
+local show_syllable = require("pinyin_display")
+
+local radical = require("radical")
+
+local function first_character_comment(env, text)
+    if env.pinyin_lookup == nil then
+        local ok, lookup = pcall(ReverseLookup, "pinyin")
+        env.pinyin_lookup = ok and lookup or false
+    end
+    if not env.spelling_cache then
+        radical.init_lookup(env, nil, "tiger_spelling")
+    end
+    local entry = radical.get_spelling_entry(env, text)
+    local parts = {entry and entry.radicals}
+    local seen = {}
+    local codes = env.pinyin_lookup and env.pinyin_lookup:lookup(text) or ""
+    for code in codes:gmatch("%S+") do
+        local spelling, digit = code:match("^([a-z]+)([0-5]?)$")
+        if spelling then
+            local tone = tonumber(digit)
+            local reading = show_syllable(spelling, tone and tone >= 1 and tone <= 4 and tone or nil)
+            if not seen[reading] then
+                parts[#parts + 1] = reading
+                seen[reading] = true
+            end
+        end
+    end
+    return #parts > 0 and "〔" .. table.concat(parts, " ") .. "〕" or ""
+end
+
 local function translator(input, seg, env)
     -- 拼音反查是以反引号 ` 开头的输入，或者带有 rvlk 标签的段落，不进行普通翻译。
     if seg:has_tag("rvlk") or input:sub(1, 1) == "`" then
@@ -4146,6 +4176,8 @@ local function translator(input, seg, env)
         return
     end
     local raw = committed_raw .. input
+    local at_start = seg.start == 0 and committed_raw == "" and committed_text == ""
+        and buffered == "" and not state.continuation_after_auto_commit
     local results = decode(raw, false, committed_text, lock)
     local yielded = 0
     for i = 1, #results do
@@ -4168,6 +4200,9 @@ local function translator(input, seg, env)
             if text ~= "" or buffered ~= "" then
                 local cand = Candidate(buffered ~= "" and "sentence_buffered" or "sentence",
                     seg.start, seg._end, text, (item.correction_count or 0) > 0 and "🐞" or "")
+                if at_start and cand.comment == "" and utf_length(text) == 1 then
+                    cand.comment = first_character_comment(env, text)
+                end
                 if buffered ~= "" then cand.quality = 1000 end
                 cand.preedit = buffered .. (buffered ~= "" and preedit ~= "" and " " or "") .. preedit
                 yield(cand)
