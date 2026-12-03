@@ -4109,8 +4109,6 @@ local function processor(key_event, env)
             save_transient_state(context, state, env)
             return 1
         end
-        -- Without a usable menu, leave the key to the schema's Down/Up
-        -- bindings and the standard navigator.
         return 2
     end
     if repr == "Up" or repr == "Down" or repr == "Page_Up" or repr == "Page_Down" then

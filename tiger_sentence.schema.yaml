@@ -37,8 +37,8 @@ engine:
   processors:
     - lua_processor@*tiger_sentence*ascii_component
     - recognizer
-    - lua_processor@*tiger_sentence*processor_component
     - key_binder
+    - lua_processor@*tiger_sentence*processor_component
     - speller
     - punctuator
     - selector
@@ -86,9 +86,7 @@ tiger_sentence:
 
 key_binder:
   bindings:
-    - { when: has_menu, accept: Tab, send: Down }
-    - { when: has_menu, accept: Shift+Tab, send: Up }
-    - { when: paging, accept: minus, send: Page_Up }
+    - { when: has_menu, accept: minus, send: Page_Up }
     - { when: has_menu, accept: equal, send: Page_Down }
 
 __include: common.yaml:/punctuator
