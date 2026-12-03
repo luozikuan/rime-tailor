@@ -54,7 +54,6 @@ engine:
     - lua_translator@*tiger_sentence*translator
   filters:
     - lua_filter@*tiger_sentence*buffer_filter
-    - lua_filter@*tiger_yin_comment
     - uniquifier #过滤重复
 
 speller:

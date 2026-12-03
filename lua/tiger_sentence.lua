@@ -4192,6 +4192,7 @@ local function translator(input, seg, env)
         return
     end
     local raw = committed_raw .. input
+    local has_reverse = input:find("`", 1, true) ~= nil
     local at_start = seg.start == 0 and committed_raw == "" and committed_text == ""
         and buffered == "" and not state.continuation_after_auto_commit
     local results = decode(raw, false, committed_text, lock)
@@ -4216,7 +4217,9 @@ local function translator(input, seg, env)
             if text ~= "" or buffered ~= "" then
                 local cand = Candidate(buffered ~= "" and "sentence_buffered" or "sentence",
                     seg.start, seg._end, text, (item.correction_count or 0) > 0 and "🐞" or "")
-                if at_start and cand.comment == "" and utf_length(text) == 1 then
+                if has_reverse then
+                    cand.comment = cand.comment .. reverse_pinyin.comment(env, raw, item.path, #committed_raw)
+                elseif at_start and cand.comment == "" and utf_length(text) == 1 then
                     cand.comment = first_character_comment(env, text)
                 end
                 if buffered ~= "" then cand.quality = 1000 end

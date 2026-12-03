@@ -2,6 +2,7 @@
 -- can traverse a dictionary word together, preserving rare word candidates
 -- that a character-only beam may prune before the second syllable arrives.
 local dictionary = require("pinyin_sentence_dictionary")
+local radical = require("radical")
 local M = {}
 local cache = require("tiger_sentence_cache")
 local roots = cache.new(32)
@@ -111,4 +112,24 @@ function M.rewind(old_raw, max_shape_length, selector_length)
     end
     return first
 end
+-- Walk the chosen path in display order. A marked dictionary edge can emit
+-- several characters, and different candidates can segment the same raw input differently.
+function M.comment(env, raw, path, committed_length)
+    if not env.spelling_cache then radical.init_lookup(env, nil, "tiger_spelling") end
+    local parts = {}
+    local function collect(edge)
+        if not edge or not edge.previous or edge.raw_length <= committed_length then return end
+        collect(edge.previous)
+        local start = edge.previous.raw_length + 1
+        if raw:sub(start, start) == "`" then
+            for _, char in ipairs(edge.edge_chars) do
+                local entry = radical.get_spelling_entry(env, char)
+                if entry then parts[#parts + 1] = "〔" .. entry.radicals .. "〕" end
+            end
+        end
+    end
+    collect(path)
+    return table.concat(parts)
+end
+
 return M
