@@ -63,14 +63,11 @@ local function pack_bucket(rows)
     return { data = table.concat(chunks), root = offset }
 end
 
-function M.load(path)
-    local file = io.open(path, "r")
-    if not file then return end
-
+local function load_rows(lines, in_entries)
     local buckets, syllables = {}, {}
     local count, max_word_syllables = 0, 0
-    local parts, in_entries = {}, false
-    for line in file:lines() do
+    local parts = {}
+    for line in lines do
         if in_entries then
             local text, code, weight = line:match("^([^\t]+)\t([^\t]+)\t(%d+)%s*$")
             if text and not text:match("^#") and code:match("^[a-z0-5 ]+$") then
@@ -107,13 +104,42 @@ function M.load(path)
             in_entries = true
         end
     end
-    file:close()
     if max_word_syllables == 0 then return end
 
     for id, rows in pairs(buckets) do
         buckets[id] = pack_bucket(rows)
     end
     return buckets, syllables, max_word_syllables
+end
+
+function M.load(path)
+    local file = io.open(path, "r")
+    if not file then return end
+    local buckets, syllables, longest = load_rows(file:lines(), false)
+    file:close()
+    return buckets, syllables, longest
+end
+
+-- Reverse lookup needs only words starting with the marked syllable.
+-- Search the source buffer in C and parse just those rows into a small trie.
+function M.load_syllable(source, spelling)
+    local prefix = "\t" .. spelling
+    local offset = 1
+    local function next_line()
+        while true do
+            local tab, last = source:find(prefix, offset, true)
+            if not tab then return end
+            offset = last + 1
+            local tone = source:byte(offset)
+            if tone and tone >= 48 and tone <= 53 then
+                local first = tab - 1
+                while first > 0 and source:byte(first) ~= 10 do first = first - 1 end
+                offset = source:find("\n", offset, true) or (#source + 1)
+                return source:sub(first + 1, offset - 1)
+            end
+        end
+    end
+    return load_rows(next_line, true)
 end
 
 function M.child(dictionary, data, node, id)

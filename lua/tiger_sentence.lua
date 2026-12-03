@@ -1626,6 +1626,8 @@ local function new_states(length)
     return states
 end
 
+local reverse_pinyin = require("tiger_sentence_pinyin")
+
 local function expand_range(raw, states, from_pos, length, minimum_consumed_end)
     minimum_consumed_end = minimum_consumed_end or -1
     -- Collect shape evidence on paths but do not put it into Beam scores.
@@ -1640,22 +1642,27 @@ local function expand_range(raw, states, from_pos, length, minimum_consumed_end)
             dedup_limit(states[position], beam_limit_at(position))
         states[position] = current
         if #current > 0 then
-            for i = 1, #lexicon_state.lengths do
-                local code_length = lexicon_state.lengths[i]
+            local lengths = lexicon_state.lengths
+            local reverse
+            if raw:sub(position + 1, position + 1) == "`" then
+                reverse, lengths = reverse_pinyin.edges(raw, position + 1, read_data_file)
+            end
+            for i = 1, #lengths do
+                local code_length = lengths[i]
                 if position + code_length <= length then
                     local original_code = raw:sub(position + 1, position + code_length)
-                    local variants = correction.searching and correction.variants(original_code, lexicon_state)
+                    local variants = not reverse and correction.searching and correction.variants(original_code, lexicon_state)
                     for vi = 0, variants and #variants or 0 do
                         local variant = vi > 0 and variants[vi] or nil
                         local code = variant and variant.code or original_code
-                        local candidates = lexicon_state.codes[code]
+                        local candidates = reverse and reverse[code_length] or lexicon_state.codes[code]
                         if candidates then
                             local selected_rank, consumed_end = parse_selector(raw, position + code_length)
                             local whole_input_edge = position == 0 and consumed_end == length
                             if consumed_end > minimum_consumed_end and
                                 not (variant and selected_rank > 0) and
                                 not (length > 1 and consumed_end - position < 2) then
-                                local selected_candidates = eligible_candidates(
+                                local selected_candidates = (reverse and selected_rank == 0) and candidates or eligible_candidates(
                                     candidates, selected_rank, whole_input_edge,
                                     active_allow_duplicate_single, code_length)
                                 -- A descendant cannot recover probability mass
@@ -1750,7 +1757,7 @@ local function expand_range(raw, states, from_pos, length, minimum_consumed_end)
                                                 lm_count = lm_count,
                                                 prev2 = prev2,
                                                 prev1 = prev1,
-                                                max_rank = math.max(item.max_rank or 1, candidate.r),
+                                                max_rank = math.max(item.max_rank or 1, reverse and 1 or candidate.r),
                                                 source_mask = direct_edge and learning.source_direct or learning.source_composed,
                                                 direct_rank = direct_edge and candidate.r or math.huge,
                                                 supplement_state = supplement_state,
@@ -1760,6 +1767,8 @@ local function expand_range(raw, states, from_pos, length, minimum_consumed_end)
                                                     code_reward_added,
                                                 previous = item,
                                                 edge_chars = chars,
+                                                reverse_display = reverse and (candidate.display ..
+                                                    raw:sub(position + code_length + 1, consumed_end)) or nil,
                                                 edge_primary_single =
                                                     protect_primary_rare and #chars == 1 and
                                                     (candidate.primary_single or selected_rank > 0),
@@ -1789,14 +1798,14 @@ local function segmented_from_path(raw, path)
     end
     local ends = {}
     while path and (path.raw_length or 0) > 0 do
-        ends[#ends + 1] = path.raw_length
+        ends[#ends + 1] = path
         path = path.previous
     end
     local pieces = {}
     local start = 1
     for index = #ends, 1, -1 do
-        local finish = ends[index]
-        pieces[#pieces + 1] = raw:sub(start, finish)
+        local finish = ends[index].raw_length
+        pieces[#pieces + 1] = ends[index].reverse_display or raw:sub(start, finish)
         start = finish + 1
     end
     return table.concat(pieces, " ")
@@ -2419,9 +2428,10 @@ local function decode(raw_code, include_early_commit, required_text_prefix, lock
         elseif states and #raw > #cache.raw and raw:sub(1, #cache.raw) == cache.raw then
             local old_n = #cache.raw
             for i = old_n + 1, #raw do states[i] = new_bucket() end
-            local max_consume = lexicon_state.max_code_len + trailing_selector_span(raw)
-            expand_range(raw, states, math.max(#prefix, old_n + 1 - max_consume), #raw, old_n)
-        elseif states and #raw < #cache.raw and cache.raw:sub(1, #raw) == raw then
+            local from = reverse_pinyin.rewind(cache.raw, lexicon_state.max_code_len, trailing_selector_span(raw))
+            expand_range(raw, states, math.max(#prefix, from), #raw, old_n)
+        elseif states and #raw < #cache.raw and cache.raw:sub(1, #raw) == raw and
+            not cache.raw:find("`", 1, true) then
             for i = #raw + 1, #cache.raw do states[i] = nil end
         else
             states = nil
@@ -2575,14 +2585,13 @@ local function decode(raw_code, include_early_commit, required_text_prefix, lock
             length <= max_code + trailing_selector_span(raw) then
             states = nil
         elseif length > old_n and raw:sub(1, old_n) == old_raw then
-            local max_consume = lexicon_state.max_code_len + trailing_selector_span(raw)
-            local from_pos = math.max(0, old_n + 1 - max_consume)
+            local from_pos = math.max(0, reverse_pinyin.rewind(old_raw, max_code, trailing_selector_span(raw)))
             states = old_states
             for index = old_n + 1, length do
                 states[index] = new_bucket()
             end
             expand_range(raw, states, from_pos, length, old_n)
-        elseif length < old_n and old_raw:sub(1, length) == raw then
+        elseif length < old_n and old_raw:sub(1, length) == raw and not old_raw:find("`", 1, true) then
             states = old_states
             for index = length + 1, old_n do
                 states[index] = nil
@@ -2691,7 +2700,8 @@ function correction.finish(raw, exact, exact_states, locked, required, full)
     end
     local minimum_end=-1
     local reused_through
-    if cache.identity == identity and cache.raw and #cache.raw > lexicon_state.max_code_len and
+    if cache.identity == identity and cache.raw and not raw:find("`", 1, true) and
+        not cache.raw:find("`", 1, true) and #cache.raw > lexicon_state.max_code_len and
         #raw > lexicon_state.max_code_len and cache.raw:sub(1, floor) == raw:sub(1, floor) then
         if cache.incomplete then
             -- Never reuse a truncated bucket. All incoming edges at/before
@@ -3609,6 +3619,7 @@ local function is_plain_char_key(key_event, repr)
     if #repr == 1 and repr:match("[a-z]") then
         return repr
     end
+    if repr == "grave" or repr == "`" then return "`" end
     if repr == "semicolon" then
         return ";"
     end
@@ -3949,6 +3960,7 @@ local function processor(key_event, env)
             save_transient_state(context, state, env)
         end
         context:push_input(ch)
+        if ch == "`" or full_before:find("`", 1, true) then return 1 end
         if is_letter and try_empty_code_commit(env, state, full_before, ch) then
             return 1
         end
@@ -4143,11 +4155,6 @@ local function first_character_comment(env, text)
 end
 
 local function translator(input, seg, env)
-    -- 拼音反查是以反引号 ` 开头的输入，或者带有 rvlk 标签的段落，不进行普通翻译。
-    if seg:has_tag("rvlk") or input:sub(1, 1) == "`" then
-        return
-    end
-
     configure_memory(env)
     ensure_lexicon(env)
     local context = env.engine.context

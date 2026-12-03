@@ -135,10 +135,7 @@ end
 
 -- 只给反查出来的候选加注释，正常整句打字的候选不受影响。
 local function is_reverse_lookup(env)
-    local composition = env.engine.context.composition
-    if not composition or composition:empty() then return false end
-    local segment = composition:back()
-    return segment:has_tag("rvlk")
+    return (env.engine.context.input or ""):find("`", 1, true) ~= nil
 end
 
 local function filter(input, env)

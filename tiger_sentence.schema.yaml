@@ -47,12 +47,10 @@ engine:
   segmentors:
     - matcher
     - abc_segmentor
-    - affix_segmentor@rvlk
     - punct_segmentor
     - fallback_segmentor
   translators:
     - punct_translator
-    - script_translator@rvlk
     - lua_translator@*tiger_sentence*translator
   filters:
     - lua_filter@*tiger_sentence*buffer_filter
@@ -60,8 +58,8 @@ engine:
     - uniquifier #过滤重复
 
 speller:
-  alphabet: "zyxwvutsrqponmlkjihgfedcba;'0123456789~"
-  initials: "abcdefghijklmnopqrstuvwxyz~"
+  alphabet: "zyxwvutsrqponmlkjihgfedcba;'0123456789~`"
+  initials: "abcdefghijklmnopqrstuvwxyz~`"
   delimiter: " "
   auto_select: false
 
@@ -96,27 +94,8 @@ key_binder:
 
 __include: common.yaml:/punctuator
 
-rvlk:
-  tag: rvlk
-  dictionary: pinyin
-  prefix: "`"
-  tips: "〔拼音反查〕"
-  initial_quality: -1
-  enable_completion: true
-  enable_user_dict: false
-  enable_auto_phrase: false
-  spelling_hints: 50
-  preedit_format:
-    __patch:
-      - pinyin.schema:/preedit_format_全拼
-      - common.yaml:/translator/preedit_7890_as_tone
-      - common.yaml:/translator/preedit_show_tone
-
-
 recognizer:
   import_preset: default
-  patterns:
-    rvlk: "^`[A-Za-z7890']*$"
 
 ascii_composer:
   good_old_caps_lock: true
