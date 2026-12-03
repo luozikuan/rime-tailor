@@ -1674,7 +1674,16 @@ local function expand_range(raw, states, from_pos, length, minimum_consumed_end)
                                     local item = current[c]
                                     local edits = (item.correction_count or 0) + (variant and variant.count or 0)
                                     if not correction.searching or (edits > 0 and edits <= 2) then
-                                        for k = 1, #selected_candidates do
+                                        local count = #selected_candidates
+                                        if reverse and selected_rank == 0 and item.reverse_display and
+                                            not original_code:find("`", 2, true) then
+                                            -- Dictionary words span the markers in their own edge. Bound
+                                            -- only the fallback that combines two independent homophones.
+                                            local keep = c <= candidate_limit and math.min(count, candidate_limit) or 0
+                                            if keep < count then states[consumed_end]._truncated = true end
+                                            count = keep
+                                        end
+                                        for k = 1, count do
                                             local candidate = selected_candidates[k]
                                             local score = item.score
                                             local prev2, prev1 = item.prev2, item.prev1
