@@ -3621,6 +3621,13 @@ local function try_early_commit(env)
     try_commit_mature_prefix(env, state, evidence_raw, visible_top)
 end
 
+local quick_symbols = {
+    a = "！", b = "》", c = "】", d = "、", e = "（", f = "“", g = "”",
+    h = "『", i = "——", j = "』", k = "￥", l = "%", m = "」", n = "「",
+    o = "〖", p = "〗", q = "：“", r = "）", s = "……", t = "→", u = "~",
+    v = "《", w = "？", x = "【", y = "·", z = "|",
+}
+
 local function is_plain_char_key(key_event, repr)
     if key_event:ctrl() or key_event:alt() or key_event:super() then
         return nil
@@ -3866,6 +3873,26 @@ local function processor(key_event, env)
         env._tiger_sentence_dot_armed = false
     end
     local ch = is_plain_char_key(key_event, repr)
+    if context.input == ";" and not context:get_option("ascii_punct") then
+        local symbol = quick_symbols[ch]
+        if symbol then
+            context:clear()
+            -- Keep the shortcut's ASCII symbols literal through Rime's formatter.
+            local literal_ascii = #symbol == 1 and context:get_option("full_shape")
+            if literal_ascii then context:set_option("full_shape", false) end
+            env.engine:commit_text(symbol)
+            if literal_ascii then context:set_option("full_shape", true) end
+            return 1
+        end
+        if repr == "space" or ch == "1" then
+            context:select(0)
+            return 1
+        end
+        if ch == ";" or ch == "2" then
+            context:select(1)
+            return 1
+        end
+    end
     if ch then
         if not context:is_composing() and
             (state.committed_raw ~= "" or state.last_seen_raw ~= "" or
@@ -3874,9 +3901,8 @@ local function processor(key_event, env)
             reset_sentence_state(context, env)
             state = sentence_state(context, env)
         end
-        -- Semicolon and apostrophe are rank selectors only for an existing
-        -- composition. At idle, leave them to punctuator so symbols.yaml can
-        -- commit Chinese punctuation directly.
+        -- At idle, punctuator opens the quick-symbol menu for semicolon and
+        -- handles apostrophe as punctuation. Within a sentence they select ranks.
         if not context:is_composing() and (ch == ";" or ch == "'") then
             return 2
         end

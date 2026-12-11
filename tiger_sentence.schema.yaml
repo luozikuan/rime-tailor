@@ -90,6 +90,9 @@ key_binder:
     - { when: has_menu, accept: equal, send: Page_Down }
 
 __include: common.yaml:/punctuator
+__patch:
+  "punctuator/half_shape/;": [ "：", "；" ]
+  "punctuator/full_shape/;": [ "：", "；" ]
 
 recognizer:
   import_preset: default
