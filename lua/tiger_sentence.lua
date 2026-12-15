@@ -4247,6 +4247,7 @@ local function translator(input, seg, env)
                     cand.comment = first_character_comment(env, text)
                 end
                 if buffered ~= "" then cand.quality = 1000 end
+                if has_reverse then preedit = reverse_pinyin.format_preedit(preedit) end
                 cand.preedit = buffered .. (buffered ~= "" and preedit ~= "" and " " or "") .. preedit
                 yield(cand)
                 yielded = yielded + 1
@@ -4257,7 +4258,7 @@ local function translator(input, seg, env)
     if yielded == 0 and buffered ~= "" then
         local cand = Candidate("sentence_buffered", seg.start, seg._end, input, "")
         cand.quality = 1000
-        cand.preedit = buffered .. (input ~= "" and " " or "") .. input
+        cand.preedit = buffered .. (input ~= "" and " " or "") .. reverse_pinyin.format_preedit(input)
         yield(cand)
     end
 end

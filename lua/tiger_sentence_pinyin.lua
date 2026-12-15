@@ -3,6 +3,7 @@
 -- that a character-only beam may prune before the second syllable arrives.
 local dictionary = require("pinyin_sentence_dictionary")
 local radical = require("radical")
+local show_syllable = require("pinyin_display")
 local M = {}
 local cache = require("tiger_sentence_cache")
 local roots = cache.new(32)
@@ -10,6 +11,12 @@ local source
 local available = {}
 local tones = { ["7"]=1, ["8"]=2, ["9"]=3, ["0"]=4 }
 local max_syllable_length = 0
+
+function M.format_preedit(preedit)
+    return (preedit:gsub("`([a-z]+)([7890])", function(spelling, digit)
+        return "`" .. show_syllable(spelling, tones[digit])
+    end))
+end
 
 local function root_for(spelling)
     local root = roots.values[spelling]
