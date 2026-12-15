@@ -51,7 +51,6 @@ speller:
 
 translator:
   dictionary: easy_en
-  # dictionary: wanxiang_english # MARK：切换到万象英文词库
   spelling_hints: 9
 
 

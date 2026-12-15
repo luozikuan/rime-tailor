@@ -47,4 +47,3 @@
 
 ## 英文
 1. 使用 easy_en 的英文词库
-2. 可切换为万象英文词库，开启方式为将万象词库的 dicts 文件夹放到方案目录下，然后在 easy_en.schema.yaml 中设置 `translator/dictionary: wanxiang_english`
