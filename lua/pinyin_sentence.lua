@@ -10,6 +10,7 @@ local default_algebra = {
 }
 local beam_width = 16
 local homophone_limit = 32
+local single_candidate_confidence = 0.90
 local decode_heap_threshold_kib = 18 * 1024
 local decode_heap_growth_kib = 4 * 1024
 local early_commit_option = "pinyin_sentence_early_commit"
@@ -121,7 +122,7 @@ local function word_edges(root, options, start, stable, tail, target)
                 words = {}
                 matches[last] = words
             end
-            local key = target and (text .. "\0" .. reading) or text
+            local key = text .. "\0" .. reading
             local previous = words[key]
             if not previous or penalty < previous.penalty or (penalty == previous.penalty
                 and (weight > previous.weight or (weight == previous.weight and (preedit < previous.preedit
@@ -163,8 +164,9 @@ local function word_edges(root, options, start, stable, tail, target)
         for _, entry in pairs(words) do entries[#entries + 1] = entry end
         table.sort(entries, function(a, b)
             if a.penalty ~= b.penalty then return a.penalty < b.penalty end
-            if a.weight == b.weight then return a.text < b.text end
-            return a.weight > b.weight
+            if a.weight ~= b.weight then return a.weight > b.weight end
+            if a.text ~= b.text then return a.text < b.text end
+            return a.reading < b.reading
         end)
         for index = 1, target and #entries or math.min(homophone_limit, #entries) do
             local entry = entries[index]
@@ -172,8 +174,14 @@ local function word_edges(root, options, start, stable, tail, target)
             for char in entry.text:gmatch(utf8_char) do
                 chars[#chars + 1] = char
             end
+            local spellings = {}
+            for spelling in entry.reading:gmatch("([^']+)'") do
+                spellings[#spellings + 1] = spelling
+            end
             edges[#edges + 1] = {
-                last = last, text = entry.text, chars = chars, preedit = entry.preedit, reading = entry.reading,
+                last = last, text = entry.text, chars = chars,
+                spellings = #spellings == #chars and spellings or nil,
+                preedit = entry.preedit, reading = entry.reading,
                 abbreviated = entry.penalty > 0,
                 prior = 0.35 * math.log((1 + entry.weight) / (1 + entries[1].weight)) - 1 - 4 * entry.penalty,
             }
@@ -183,8 +191,9 @@ local function word_edges(root, options, start, stable, tail, target)
 end
 
 local function higher_score(a, b)
-    if a.score == b.score then return a.text < b.text end
-    return a.score > b.score
+    if a.score ~= b.score then return a.score > b.score end
+    if a.text ~= b.text then return a.text < b.text end
+    return a.preedit < b.preedit
 end
 
 local function score_edge(state, edge, resources)
@@ -192,10 +201,11 @@ local function score_edge(state, edge, resources)
     local a, b, c, d, count = state.a, state.b, state.c, state.d, state.count
     local match_state, reward = state.match_state, state.reward
     local score = state.score + edge.prior
-    for _, char in ipairs(edge.chars) do
+    for i, char in ipairs(edge.chars) do
         if model then
             local logp
-            logp, a, b, c, d, count = model.step(a, b, c, d, count, char)
+            logp, a, b, c, d, count = model.step(a, b, c, d, count, char,
+                edge.spellings and edge.spellings[i])
             score = score + logp
         end
         if matcher.count > 0 then
@@ -297,11 +307,15 @@ local function decode(input, resources, history, track_prefixes, env)
                         end
                         local next_states = states[edge.last] or {}
                         states[edge.last] = next_states
-                        local previous = next_states[text]
+                        local key = text
+                        if model and model.joint then
+                            key = text .. "\0" .. a .. ":" .. b .. ":" .. c .. ":" .. d
+                        end
+                        local previous = next_states[key]
                         if not previous or score >= previous.score then
                             local preedit = state.preedit == "" and edge.preedit or state.preedit .. " " .. edge.preedit
                             if not previous or score > previous.score or preedit < previous.preedit then
-                                next_states[text] = {
+                                next_states[key] = {
                                     text = text, preedit = preedit, score = score, a = a, b = b, c = c, d = d, count = count,
                                     match_state = match_state, reward = reward,
                                     raw_length = edge.last, text_length = #text,
@@ -327,6 +341,16 @@ local function decode(input, resources, history, track_prefixes, env)
         end
         table.sort(ranked, higher_score)
         candidates = ranked
+    end
+    if model and model.joint then
+        local unique, seen = {}, {}
+        for _, candidate in ipairs(candidates) do
+            if not seen[candidate.text] then
+                seen[candidate.text] = true
+                unique[#unique + 1] = candidate
+            end
+        end
+        candidates = unique
     end
     local snapshot = {
         input = input, history = history, track_prefixes = track_prefixes, learning_index = learning_index,
@@ -385,6 +409,20 @@ local function early_prefix(input, candidates, consumed, previous_evidence)
         prefix = prefix.previous
     end
     return nil, evidence
+end
+
+local function displayed_candidate_count(candidates, limit, check_confidence)
+    local count = math.min(limit, #candidates)
+    if not check_confidence or count < 2 then return count end
+
+    -- Normalize over the full ranked menu before applying the display limit.
+    -- Subtracting the top score keeps every exponent at or below zero.
+    local best_score = candidates[1].score
+    local total = 1
+    for i = 2, #candidates do
+        total = total + math.exp(candidates[i].score - best_score)
+    end
+    return total <= 1 / single_candidate_confidence and 1 or count
 end
 
 local function prefix_completions(dictionary, matches)
@@ -597,8 +635,12 @@ function M.init(env)
     local shared_dir = rime_api.get_shared_data_dir()
     local config = env.engine.schema.config
     env.enable_completion = config:get_bool("translator/enable_completion") ~= false
-    local candidate_limit = config:get_int("pinyin_sentence/candidate_limit")
-    if candidate_limit then
+    local limit_key = "pinyin_sentence/candidate_limit"
+    env.adaptive_candidate_limit = config:get_string(limit_key) == "adaptive"
+    local candidate_limit = not env.adaptive_candidate_limit and config:get_int(limit_key)
+    if env.adaptive_candidate_limit then
+        env.candidate_limit = 3
+    elseif candidate_limit then
         env.candidate_limit = math.max(1, math.min(candidate_limit, homophone_limit))
     end
     local spelling, rules, delimiters, finals, neutral_tone_aliases = spelling_config(config)
@@ -608,9 +650,7 @@ function M.init(env)
     if not resources then
         local lexicon = lexicons_by_directory[directory_key]
         if not lexicon then
-            local model_path = "/models/sentence-fivegram-mobile.bin"
-            local paths = { user_dir .. model_path }
-            if shared_dir ~= user_dir then paths[#paths + 1] = shared_dir .. model_path end
+            local paths = reader.candidate_paths(user_dir, shared_dir)
             local model, err = reader.try_load({
                 page_bytes = 4 * 1024 * 1024, index_pages = 32,
                 context_entries = 4096, logp_entries = 8192,
@@ -711,7 +751,8 @@ function M.func(input, segment, env)
         local prefix = env.early_result
         context:set_property(proposal_property, prefix and (input .. "\t" .. prefix.raw_length .. "\t" .. prefix.text) or "")
     end
-    local candidate_limit = env.candidate_limit or homophone_limit
+    local count = displayed_candidate_count(candidates, env.candidate_limit or homophone_limit,
+        env.adaptive_candidate_limit and consumed == #input)
     local completions
     -- In the combined menu, script_translator supplies spelling completions.
     if env.enable_completion and not env.candidate_limit and resources.prefixes[input]
@@ -724,7 +765,7 @@ function M.func(input, segment, env)
     if whole_input then
         local spellings = { input }
         if not raw_only then
-            for i = 1, math.min(candidate_limit, #candidates) do
+            for i = 1, count do
                 spellings[i + 1] = candidates[i].preedit
             end
         end
@@ -740,7 +781,6 @@ function M.func(input, segment, env)
         yield(candidate)
         return
     end
-    local count = math.min(candidate_limit, #candidates)
     local seen = completions and {}
     for index = 1, count do
         local entry = candidates[index]

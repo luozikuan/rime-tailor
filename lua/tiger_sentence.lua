@@ -954,10 +954,10 @@ function ranking_prior.begin_search_history()
     return 0, 0, 0, 0, 0
 end
 
-function ranking_prior.search_logp(lm1, lm2, lm3, lm4, lm_count, prev2, prev1, target)
+function ranking_prior.search_logp(lm1, lm2, lm3, lm4, lm_count, prev2, prev1, target, spelling)
     local model = ensure_kn()
     if model and model.step then
-        return call_model(model, "step", lm1, lm2, lm3, lm4, lm_count, target)
+        return call_model(model, "step", lm1, lm2, lm3, lm4, lm_count, target, spelling)
     end
     return logp(prev2, prev1, target), lm1, lm2, lm3, lm4, lm_count
 end
@@ -1697,7 +1697,7 @@ local function expand_range(raw, states, from_pos, length, minimum_consumed_end)
                                                 local probability
                                                 probability, lm1, lm2, lm3, lm4, lm_count = ranking_prior.search_logp(
                                                     lm1, lm2, lm3, lm4, lm_count,
-                                                    prev2, prev1, chars[ci])
+                                                    prev2, prev1, chars[ci], candidate.spellings and candidate.spellings[ci])
                                                 score = score + probability
                                                 score = score + emitted_character_reward
                                                 if has_supplements then
@@ -2355,11 +2355,17 @@ end -- result-comparison helpers
 -- ordinary expansion attached to that edge; otherwise adding a suffix would
 -- silently change scores or rare-character protection at the lock boundary.
 ranking_prior.resolve_locked_edge = function(raw, raw_start, raw_end, text)
-    for i = 1, #lexicon_state.lengths do
-        local code_length = lexicon_state.lengths[i]
+    local reverse, lengths
+    if raw:sub(raw_start + 1, raw_start + 1) == "`" then
+        reverse, lengths = reverse_pinyin.edges(raw, raw_start + 1, read_data_file)
+    else
+        lengths = lexicon_state.lengths
+    end
+    for i = 1, #lengths do
+        local code_length = lengths[i]
         local code_end = raw_start + code_length
         if code_end <= raw_end then
-            local candidates = lexicon_state.codes[raw:sub(raw_start + 1, code_end)]
+            local candidates = reverse and reverse[code_length] or lexicon_state.codes[raw:sub(raw_start + 1, code_end)]
             if candidates then
                 local selected_rank, consumed_end = parse_selector(raw, code_end)
                 if consumed_end == raw_end then
@@ -2494,11 +2500,11 @@ local function decode(raw_code, include_early_commit, required_text_prefix, lock
                     edge_primary_single = candidate and protect_primary_rare and #chars == 1 and
                         (candidate.primary_single or selected_rank > 0),
                     edge_code_length = candidate and protect_primary_rare and code_length or nil }
-                for _, ch in ipairs(chars) do
+                for ci, ch in ipairs(chars) do
                     local probability
                     probability, item.lm1, item.lm2, item.lm3, item.lm4, item.lm_count =
                         ranking_prior.search_logp(item.lm1, item.lm2, item.lm3, item.lm4, item.lm_count,
-                            item.prev2, item.prev1, ch)
+                            item.prev2, item.prev1, ch, candidate and candidate.spellings and candidate.spellings[ci])
                     item.score = item.score + probability + emitted_character_reward
                     if has_supplements then
                         local reward

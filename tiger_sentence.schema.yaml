@@ -12,7 +12,7 @@ schema:
     整个输入由一个词条完整匹配时，候选菜单保留全部名次供手选。
     自动选重最低码数默认为 3：分段路径中的非首选单字至少三码才按语言模型分数竞争，
     非首选多字词仍必须显式选重；分号/引号/数字写入编码选重。
-    首次输入时用 Lua 分页加载 models/sentence-fivegram-mobile.bin 做五阶 Kneser-Ney 打分。
+    首次输入时用 Lua 分页加载 models/joint-fivegram.bin 做字音联合五阶打分。
     形码证据和紧凑词先验仅重排现有候选，不进入自动上屏置信度。
   dependencies:
     - pinyin

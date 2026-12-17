@@ -1,4 +1,4 @@
--- TCSKNM03 paged character fivegram reader.
+-- TCSKNM03 paged character and character/pronunciation fivegram reader.
 -- Pure Lua: intentionally avoids string.pack/unpack so LuaJIT 5.1 can use it.
 local M = {}
 local LN10 = math.log(10)
@@ -35,6 +35,17 @@ local function u64(s, p)
     local value = low + high * 4294967296
     if value > 9007199254740991 then error("TCSKNM03 offset exceeds exact Lua number") end
     return value
+end
+
+local function f32(s, p)
+    if string.unpack then return (string.unpack("<f", s, p)) end
+    local bits = u32(s, p)
+    local sign = bits >= 2147483648 and -1 or 1
+    local exponent = math.floor(bits / 8388608) % 256
+    local fraction = bits % 8388608 / 8388608
+    assert(exponent < 255, "non-finite TCSKNM03 codebook value")
+    if exponent == 0 then return sign * fraction * 2^-126 end
+    return sign * (1 + fraction) * 2^(exponent - 127)
 end
 
 local function id_bytes(id)
@@ -77,10 +88,12 @@ local function read_at(file, offset, count)
 end
 
 local function decode_probability(q, quant)
+    if quant.probabilities then return f32(quant.probabilities, q * 4 + 1) end
     return quant.pmin + q * quant.pstep
 end
 
 local function decode_backoff(q, quant)
+    if quant.backoffs then return f32(quant.backoffs, q * 4 + 1) end
     if q == 0 then return 0.0 end
     return quant.bmin + (q - 1) * quant.bstep
 end
@@ -88,14 +101,15 @@ end
 local function parse_header(data, actual_size)
     assert(#data == HEADER_SIZE and data:sub(1,8) == "TCSKNM03", "not a TCSKNM03 model")
     local version=u32(data,9)
-    assert((version == 1 or version == 2) and u32(data,13) == HEADER_SIZE, "unsupported TCSKNM03 version")
+    assert((version == 1 or version == 2 or version == 3) and u32(data,13) == HEADER_SIZE,
+        "unsupported TCSKNM03 version")
     assert(u64(data,17) == actual_size, "TCSKNM03 size mismatch")
     assert(u32(data,25) == 5 and u32(data,33) == 256, "invalid TCSKNM03 layout")
     local result = {
         file_size=actual_size, vocab_count=u32(data,29), index_stride=u32(data,37),
         vocab_offset=u64(data,41), vocab_bytes=u64(data,49),
         unknown=u16(data,57), bos=u16(data,59), eos=u16(data,61),
-        sections={}, quant={}, version=version, quant_bytes=version==2 and 1 or 2
+        sections={}, quant={}, version=version, joint=version==3, quant_bytes=version==1 and 2 or 1
     }
     for i=0,3 do
         local p = 65 + i*24
@@ -107,10 +121,15 @@ local function parse_header(data, actual_size)
     end
     for i=0,4 do
         local p=161+i*16
-        result.quant[i+1] = {
-            pmin=i32(data,p)/1e7, pstep=u32(data,p+4)/(version==2 and 1e9 or 1e12),
-            bmin=i32(data,p+8)/1e7, bstep=u32(data,p+12)/(version==2 and 1e9 or 1e12)
-        }
+        if result.joint then
+            result.quant[i+1] = {probability_offset=u64(data,p), backoff_offset=u64(data,p+8)}
+        else
+            local scale = version==2 and 1e9 or 1e12
+            result.quant[i+1] = {
+                pmin=i32(data,p)/1e7, pstep=u32(data,p+4)/scale,
+                bmin=i32(data,p+8)/1e7, bstep=u32(data,p+12)/scale
+            }
+        end
     end
     return result
 end
@@ -131,6 +150,17 @@ function M.load(path, limits)
         local qbytes=header.quant_bytes
         local read_q=qbytes==1 and string.byte or u16
         local successor_bytes=2+qbytes
+        -- Joint models use 16-bit unigram codebook indices and 8-bit
+        -- indices for the other orders. A block stores its history's backoff.
+        local unigram_bytes=header.joint and 2 or qbytes
+        local read_unigram=unigram_bytes==2 and u16 or string.byte
+        if header.joint then
+            for order, quant in ipairs(header.quant) do
+                local size=order==1 and 65536*4 or 256*4
+                quant.probabilities=read_at(file,quant.probability_offset,size)
+                quant.backoffs=read_at(file,quant.backoff_offset,size)
+            end
+        end
         local directories={}
         for order=2,5 do
             local raw=read_at(file,header.sections[order].directory_offset,256*BUCKET_META_SIZE)
@@ -140,15 +170,22 @@ function M.load(path, limits)
         end
 
         local vocab_raw=read_at(file,header.vocab_offset,header.vocab_bytes)
-        local token_ids, tokens, unigram_p, unigram_b = {}, {}, {}, {}
+        local token_ids, readings, unigram_p = {}, {}, {}
         local p=1
         for id=0,header.vocab_count-1 do
             local length=u16(vocab_raw,p); p=p+2
             local token=vocab_raw:sub(p,p+length-1); p=p+length
-            local pq=read_q(vocab_raw,p); local bq=read_q(vocab_raw,p+qbytes); p=p+qbytes*2
-            token_ids[token]=id; tokens[id+1]=token
+            local pq=read_unigram(vocab_raw,p); p=p+unigram_bytes*2
+            token_ids[token]=id
             unigram_p[id+1]=decode_probability(pq,header.quant[1])
-            unigram_b[id+1]=decode_backoff(bq,header.quant[1])
+            if header.joint then
+                local char=token:match("^([^/]+)/")
+                if char then
+                    local ids=readings[char] or {}
+                    ids[#ids+1]=id
+                    readings[char]=ids
+                end
+            end
         end
         assert(p-1 == #vocab_raw, "invalid TCSKNM03 vocabulary")
 
@@ -262,11 +299,13 @@ function M.load(path, limits)
             local page_key=order..":"..bucket..":"..entry
             local data=get_page(page_key,offset,finish-offset)
             local pos=1
-            local block_header=context_len*2+qbytes+2
+            local bow_bytes=header.joint and order==2 and 2 or qbytes
+            local read_bow=bow_bytes==2 and u16 or string.byte
+            local block_header=context_len*2+bow_bytes+2
             while pos<=#data do
                 local compared=compare_block(data,pos,history,start,context_len)
-                local bowq=read_q(data,pos+context_len*2)
-                local count=u16(data,pos+context_len*2+qbytes)
+                local bowq=read_bow(data,pos+context_len*2)
+                local count=u16(data,pos+context_len*2+bow_bytes)
                 local successors=pos+block_header
                 if compared==0 then
                     local located={key=page_key,offset=offset,length=finish-offset,
@@ -289,7 +328,8 @@ function M.load(path, limits)
             return token_ids[token]
         end
 
-        local model={path=path,bytes=actual,format="TCSKNM03",version=header.version,quant_bits=qbytes*8,order=5,bos_id=header.bos}
+        local model={path=path,bytes=actual,format="TCSKNM03",version=header.version,
+            joint=header.joint,quant_bits=qbytes*8,order=5,bos_id=header.bos}
         local function score_history(history,id)
             local count=math.floor(#history/2)
             local total=0.0
@@ -303,14 +343,7 @@ function M.load(path, limits)
             local probability=unigram_p[id+1] or unigram_p[header.unknown+1]
             return (total+probability)*LN10
         end
-        function model.step(lm1,lm2,lm3,lm4,count,target)
-            assert(file,"closed TCSKNM03")
-            local id=token_id(target) or header.unknown
-            local history
-            if count<=1 then history=id_bytes(lm1)
-            elseif count==2 then history=id_bytes(lm2)..id_bytes(lm1)
-            elseif count==3 then history=id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1)
-            else history=id_bytes(lm4)..id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1) end
+        local function cached_score(history,id)
             local key=history..id_bytes(id)
             local score=steps.values[key]
             if score==nil then
@@ -320,6 +353,34 @@ function M.load(path, limits)
                 assert(score==score and math.abs(score)<math.huge,"non-finite TCSKNM03 score")
                 cache_put(steps,key,score)
             elseif diagnostics then counters.step_hits=counters.step_hits+1 end
+            return score
+        end
+        local aliases={nue="nve",lue="lve"}
+        function model.step(lm1,lm2,lm3,lm4,count,target,spelling)
+            assert(file,"closed TCSKNM03")
+            local history
+            if count<=1 then history=id_bytes(lm1)
+            elseif count==2 then history=id_bytes(lm2)..id_bytes(lm1)
+            elseif count==3 then history=id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1)
+            else history=id_bytes(lm4)..id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1) end
+            local id=token_id(target)
+            if header.joint and spelling then
+                id=token_ids[target.."/"..(aliases[spelling] or spelling)] or id
+            end
+            local score
+            if id then
+                score=cached_score(history,id)
+            elseif readings[target] then
+                -- Shape input (or a dictionary reading absent from the model)
+                -- selects the best available pronunciation in this history.
+                for _, reading_id in ipairs(readings[target]) do
+                    local candidate=cached_score(history,reading_id)
+                    if not score or candidate>score then score,id=candidate,reading_id end
+                end
+            else
+                id=header.unknown
+                score=cached_score(history,id)
+            end
             return score,id,lm1,lm2,lm3,math.min(4,count+1)
         end
         function model.logp(prev2,prev1,target)
@@ -329,6 +390,19 @@ function M.load(path, limits)
             return model.step(a,b,c,d,n,target)
         end
         function model.has_observed_bigram(previous,target)
+            if header.joint then
+                local left=readings[previous]
+                local right=readings[target]
+                if not left or not right then return false end
+                for _, left_id in ipairs(left) do
+                    local history=id_bytes(left_id)
+                    for _, right_id in ipairs(right) do
+                        local _,_,observed=lookup(2,history,1,right_id)
+                        if observed then return true end
+                    end
+                end
+                return false
+            end
             local left=token_id(previous); local right=token_id(target)
             if left==nil or right==nil then return false end
             local history=id_bytes(left)

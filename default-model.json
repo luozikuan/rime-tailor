@@ -1,24 +1,18 @@
 {
-  "name": "corpus4-articles-nonnews-50-25-25-mainline-budget-q8",
+  "name": "whitetiger-joint-fivegram",
   "format": "TCSKNM03",
-  "filename": "sentence-fivegram-mobile.bin",
-  "bytes": 405663171,
-  "sha256": "cb13033f6848c8769a40b7a763c132bc3315f799a155db7369b08b51cd053806",
+  "filename": "joint-fivegram.bin",
+  "bytes": 542474967,
+  "sha256": "de21f4971c3e51e512acb3d7e38d442913409810d5b13bd7bd5d6146037eb9db",
   "profile": "compact",
   "order": 5,
-  "format_version": 2,
+  "format_version": 3,
   "quantization_bits": 8,
   "counts": [
-    20799,
-    7959327,
-    69562625,
-    10273459,
-    8415769
-  ],
-  "weights": {
-    "corpus4_wsmerge": 0.5,
-    "articles": 0.25,
-    "brightmart_nonnews": 0.25
-  },
-  "pruning": "history-weighted single-deletion KL, protected prefixes, recomputed backoff"
+    20934,
+    7528633,
+    65305265,
+    24000000,
+    16000000
+  ]
 }

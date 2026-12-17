@@ -1,18 +1,20 @@
--- Mainline model discovery: TCSKNM03 fivegram only. No legacy model fallback.
+-- Prefer the joint fivegram in the user directory, then the shared directory.
 local fivegram=require("tiger_sentence_fivegram")
 local M={}
 function M.new(performance)
     local reader={BOS="\2",EOS="\3"}
-    function reader.candidate_paths()
+    function reader.candidate_paths(user, shared)
         local paths={}
-        if rime_api then
-            local user=rime_api.get_user_data_dir and rime_api.get_user_data_dir()
-            local shared=rime_api.get_shared_data_dir and rime_api.get_shared_data_dir()
-            if user and user~="" then
-                paths[#paths+1]=user.."/models/sentence-fivegram-mobile.bin"
-                paths[#paths+1]=user.."/sentence-fivegram-mobile.bin"
-            end
-            if shared and shared~="" then paths[#paths+1]=shared.."/models/sentence-fivegram-mobile.bin" end
+        if not user and rime_api then
+            user=rime_api.get_user_data_dir and rime_api.get_user_data_dir()
+            shared=rime_api.get_shared_data_dir and rime_api.get_shared_data_dir()
+        end
+        if user and user~="" then
+            paths[#paths+1]=user.."/models/joint-fivegram.bin"
+            paths[#paths+1]=user.."/joint-fivegram.bin"
+        end
+        if shared and shared~="" and shared~=user then
+            paths[#paths+1]=shared.."/models/joint-fivegram.bin"
         end
         return paths
     end

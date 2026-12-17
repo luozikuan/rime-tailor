@@ -7,7 +7,7 @@ schema:
   version: "2026-11-27"
   description: |
     全拼整句，7890 标记一至四声，未标声调的音节匹配任意声调。
-    用英文单引号隔开音节，词典和字级 5-gram 在首次输入时加载。
+    用英文单引号隔开音节，词典和字音联合五阶模型在首次输入时加载。
 
 __include: common.yaml:/punctuator
 
@@ -72,8 +72,8 @@ translator:
       - common.yaml:/translator/preedit_show_tone
 
 pinyin_sentence:
-  # 先显示三条整句，再接拼音词典候选。
-  candidate_limit: 3
+  # 首选整句的归一化置信度达到 90% 时显示一条，否则最多三条，再接词库候选。
+  candidate_limit: adaptive
   # 提交非首选整句时，记录纠正片段并调整后续候选排序。
   candidate_learning: true
 

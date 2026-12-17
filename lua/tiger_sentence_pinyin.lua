@@ -43,7 +43,7 @@ function M.edges(raw, start, read_data_file)
         end
     end
     local groups, lengths = {}, {}
-    local function visit(marker, data, node, count, display, root)
+    local function visit(marker, data, node, count, display, spellings, root)
         local letters = raw:match("^([a-z]+)", marker + 1) or ""
         for size = 1, math.min(max_syllable_length, #letters) do
             local typed = letters:sub(1, size)
@@ -60,6 +60,8 @@ function M.edges(raw, start, read_data_file)
                     if not tone or tone == reading.tone then
                         local next_data, next_node = dictionary.child(index.buckets, data, node, reading.id)
                         if next_data then
+                            local next_spellings = {table.unpack(spellings)}
+                            next_spellings[count] = reading.spelling
                             for word, weight in dictionary.words(next_data, next_node) do
                                 if utf8.len(word) == count then
                                     local length = stop - start + 1
@@ -71,12 +73,13 @@ function M.edges(raw, start, read_data_file)
                                     end
                                     local previous = group[word]
                                     if not previous or previous.weight < weight then
-                                        group[word] = {t=word, r=1, weight=weight, display=label}
+                                        group[word] = {t=word, r=1, weight=weight, display=label,
+                                            spellings=next_spellings}
                                     end
                                 end
                             end
                             if raw:sub(stop+1,stop+1) == "`" then
-                                visit(stop+1, next_data, next_node, count+1, label, index)
+                                visit(stop+1, next_data, next_node, count+1, label, next_spellings, index)
                             end
                         end
                     end
@@ -87,7 +90,7 @@ function M.edges(raw, start, read_data_file)
             if typed == "ju" then extend("yu") end
         end
     end
-    visit(start, nil, nil, 1, "")
+    visit(start, nil, nil, 1, "", {})
     table.sort(lengths)
     for _, length in ipairs(lengths) do
         local list = {}
