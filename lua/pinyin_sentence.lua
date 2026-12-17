@@ -2,6 +2,8 @@ local reader = require("tiger_sentence_ngram").new()
 local supplement = require("sentence_supplement")
 local learning = require("sentence_learning")
 local dictionary_reader = require("pinyin_sentence_dictionary")
+local key_correction = require("tiger_sentence_correction")
+local neighbors = key_correction.neighbors
 
 local M = {}
 local default_algebra = {
@@ -9,6 +11,11 @@ local default_algebra = {
     "derive/^([a-z]+)[0-5]$/$1/", "erase/^.*[05]$/", "xlit/1234/7890/",
 }
 local beam_width = 16
+local correction_beam_width = 6
+local correction_seed_limit = 8
+local correction_homophone_limit = 12
+local correction_cost = 6
+local correction_option = "pinyin_sentence_key_correction"
 local homophone_limit = 32
 local single_candidate_confidence = 0.90
 local decode_heap_threshold_kib = 18 * 1024
@@ -91,20 +98,32 @@ local function load_spellings(rules, syllables, neutral_tone_aliases)
     return codes, prefixes, max_length
 end
 
-local function syllable_options(input, start, resources)
+local function syllable_options(input, start, resources, correct)
     local options = {}
     for stop = start, math.min(#input, start + resources.max_code_length - 1) do
         if contains(resources.delimiters, input:sub(stop, stop)) then break end
         local code = input:sub(start, stop)
-        local entries = resources.codes[code]
         local next_key = input:sub(stop + 1, stop + 1)
         local separator = contains(resources.delimiters, next_key)
-        if entries and not contains(resources.finals, next_key) then
+        if not contains(resources.finals, next_key) then
             local last = stop + (separator and 1 or 0)
-            options[#options + 1] = {
-                entries = entries, last = last,
-                display = code .. (separator and last == #input and next_key or ""),
-            }
+            local suffix = separator and last == #input and next_key or ""
+            local function add(spelling, corrected)
+                local entries = resources.codes[spelling]
+                if entries then
+                    options[#options + 1] = {
+                        entries = entries, last = last, display = spelling .. suffix, corrected = corrected,
+                    }
+                end
+            end
+            add(code, false)
+            if correct then
+                for i = 1, #code do
+                    for _, key in ipairs(neighbors[code:sub(i, i)] or {}) do
+                        add(code:sub(1, i - 1) .. key .. code:sub(i + 1), true)
+                    end
+                end
+            end
         end
         if separator then break end
     end
@@ -112,15 +131,16 @@ local function syllable_options(input, start, resources)
 end
 
 local function word_edges(root, options, start, stable, tail, target)
-    local matches = {}
+    local matches, corrections = {}, {}
 
-    local function add_words(data, node, last, preedit, reading, penalty)
+    local function add_words(data, node, last, preedit, reading, penalty, corrected)
+        local group = corrected and corrections or matches
         for text, weight in dictionary_reader.words(data, node) do
             if target and target:sub(1, #text) ~= text then goto continue end
-            local words = matches[last]
+            local words = group[last]
             if not words then
                 words = {}
-                matches[last] = words
+                group[last] = words
             end
             local key = text .. "\0" .. reading
             local previous = words[key]
@@ -133,7 +153,7 @@ local function word_edges(root, options, start, stable, tail, target)
         end
     end
 
-    local function visit(data, node, last, preedit, reading, penalty)
+    local function visit(data, node, last, preedit, reading, penalty, corrected)
         if tail then
             if last == tail.start then
                 local display = preedit == "" and tail.prefix or preedit .. " " .. tail.prefix
@@ -144,49 +164,57 @@ local function word_edges(root, options, start, stable, tail, target)
                 return
             end
         elseif data and last > stable then
-            add_words(data, node, last, preedit, reading, penalty)
+            add_words(data, node, last, preedit, reading, penalty, corrected)
         end
         for _, syllable in ipairs(options[last + 1] or {}) do
+            if corrected and syllable.corrected then goto continue end
             local display = preedit == "" and syllable.display or preedit .. " " .. syllable.display
             for _, entry in ipairs(syllable.entries) do
                 local child_data, child = dictionary_reader.child(root, data, node, entry.id)
-                if child then
-                    visit(child_data, child, syllable.last, display, reading .. entry.spelling .. "'", penalty + entry.penalty)
+                if child and (not syllable.corrected or entry.penalty == 0) then
+                    visit(child_data, child, syllable.last, display, reading .. entry.spelling .. "'",
+                        penalty + entry.penalty, corrected or syllable.corrected)
                 end
             end
+            ::continue::
         end
     end
 
     visit(nil, nil, start - 1, "", "", 0)
     local edges = {}
-    for last, words in pairs(matches) do
-        local entries = {}
-        for _, entry in pairs(words) do entries[#entries + 1] = entry end
-        table.sort(entries, function(a, b)
-            if a.penalty ~= b.penalty then return a.penalty < b.penalty end
-            if a.weight ~= b.weight then return a.weight > b.weight end
-            if a.text ~= b.text then return a.text < b.text end
-            return a.reading < b.reading
-        end)
-        for index = 1, target and #entries or math.min(homophone_limit, #entries) do
-            local entry = entries[index]
-            local chars = {}
-            for char in entry.text:gmatch(utf8_char) do
-                chars[#chars + 1] = char
+    local function append_edges(group, corrected)
+        for last, words in pairs(group) do
+            local entries = {}
+            for _, entry in pairs(words) do entries[#entries + 1] = entry end
+            table.sort(entries, function(a, b)
+                if a.penalty ~= b.penalty then return a.penalty < b.penalty end
+                if a.weight ~= b.weight then return a.weight > b.weight end
+                if a.text ~= b.text then return a.text < b.text end
+                return a.reading < b.reading
+            end)
+            local limit = corrected and correction_homophone_limit or homophone_limit
+            for index = 1, target and #entries or math.min(limit, #entries) do
+                local entry = entries[index]
+                local chars = {}
+                for char in entry.text:gmatch(utf8_char) do
+                    chars[#chars + 1] = char
+                end
+                local spellings = {}
+                for spelling in entry.reading:gmatch("([^']+)'") do
+                    spellings[#spellings + 1] = spelling
+                end
+                edges[#edges + 1] = {
+                    last = last, text = entry.text, chars = chars,
+                    spellings = #spellings == #chars and spellings or nil,
+                    preedit = entry.preedit, reading = entry.reading,
+                    abbreviated = entry.penalty > 0, corrected = corrected,
+                    prior = 0.35 * math.log((1 + entry.weight) / (1 + entries[1].weight)) - 1 - 4 * entry.penalty,
+                }
             end
-            local spellings = {}
-            for spelling in entry.reading:gmatch("([^']+)'") do
-                spellings[#spellings + 1] = spelling
-            end
-            edges[#edges + 1] = {
-                last = last, text = entry.text, chars = chars,
-                spellings = #spellings == #chars and spellings or nil,
-                preedit = entry.preedit, reading = entry.reading,
-                abbreviated = entry.penalty > 0,
-                prior = 0.35 * math.log((1 + entry.weight) / (1 + entries[1].weight)) - 1 - 4 * entry.penalty,
-            }
         end
     end
+    append_edges(matches, false)
+    append_edges(corrections, true)
     return edges
 end
 
@@ -225,7 +253,7 @@ local function reclaim_decode_heap(env)
     env.decode_heap_threshold = math.max(decode_heap_threshold_kib, collectgarbage("count") + decode_heap_growth_kib)
 end
 
-local function decode(input, resources, history, track_prefixes, env)
+local function decode(input, resources, history, track_prefixes, env, correct)
     local root, model = resources.dictionary, resources.model
     local cached, live_learning = env.decode_cache, env.learning
     local learning_index = live_learning and live_learning.store.index
@@ -233,7 +261,7 @@ local function decode(input, resources, history, track_prefixes, env)
     local track_paths = track_prefixes or live_learning
     local stable = -1
     if cached and cached.history == history and cached.track_prefixes == track_prefixes
-        and cached.learning_index == learning_index then
+        and cached.learning_index == learning_index and cached.correct == correct then
         local shared = 0
         local limit = math.min(#input, #cached.input)
         while shared < limit and input:byte(shared + 1) == cached.input:byte(shared + 1) do
@@ -250,7 +278,7 @@ local function decode(input, resources, history, track_prefixes, env)
     local first = math.max(0, stable + 1 - resources.max_word_span)
     local options = {}
     for position = first + 1, #input do
-        options[position] = syllable_options(input, position, resources)
+        options[position] = syllable_options(input, position, resources, correct)
     end
 
     local start = {
@@ -268,39 +296,64 @@ local function decode(input, resources, history, track_prefixes, env)
         end
     end
     local states = { [0] = { [""] = start } }
-    local beams = {}
+    local beams, corrected_beams = {}, {}
     local candidates, consumed = {}, 0
     if stable >= 0 then
         -- The retained beams hold original scores without the sentence-end bonus.
         for last = 0, stable do
             local beam = cached.beams[last]
             beams[last] = beam
+            corrected_beams[last] = cached.corrected_beams[last]
             if beam and last > 0 then candidates, consumed = beam, last end
         end
     end
     for last = first, #input do
         local beam = beams[last]
+        local corrected_beam = corrected_beams[last]
         if last > stable and states[last] then
-            beam = {}
-            for _, state in pairs(states[last]) do beam[#beam + 1] = state end
+            beam, corrected_beam = {}, {}
+            for _, state in pairs(states[last]) do
+                local group = state.corrected and corrected_beam or beam
+                group[#group + 1] = state
+            end
             states[last] = nil
-            table.sort(beam, higher_score)
-            beams[last] = beam
+            if #beam > 0 then
+                table.sort(beam, higher_score)
+                beams[last] = beam
+            else
+                beam = nil
+            end
+            if #corrected_beam > 0 then
+                table.sort(corrected_beam, higher_score)
+                if last < #input then
+                    for index = #corrected_beam, correction_beam_width + 1, -1 do
+                        corrected_beam[index] = nil
+                    end
+                end
+                corrected_beams[last] = corrected_beam
+            else
+                corrected_beam = nil
+            end
         end
-        if beam then
-            if last > 0 then candidates, consumed = beam, last end
-            if last < #input then
-                -- Limit partial paths at each input boundary before scoring their continuations.
-                local edges = word_edges(root, options, last + 1, stable)
-                for index = 1, math.min(beam_width, #beam) do
+        if beam and last > 0 then candidates, consumed = beam, last end
+        if (beam or corrected_beam) and last < #input then
+            -- Limit partial paths at each input boundary before scoring their continuations.
+            local edges = word_edges(root, options, last + 1, stable)
+            local function extend(group, limit)
+                for index = 1, math.min(limit, #group) do
                     reclaim_decode_heap(env)
-                    local state = beam[index]
+                    local state = group[index]
                     for _, edge in ipairs(edges) do
+                        if edge.corrected and (state.corrected or index > correction_seed_limit) then goto continue end
+                        local corrected = state.corrected or edge.corrected
                         local score, match_state, reward, a, b, c, d, count = score_edge(state, edge, resources)
                         local text = state.text .. edge.text
                         local reading = live_learning and (state.reading .. edge.reading)
                         local learned = 0
-                        if has_learning then
+                        if edge.corrected then
+                            -- Learning entries refer to exact raw spellings.
+                            score = score - correction_cost - (state.learning_score or 0)
+                        elseif has_learning and not corrected then
                             learned = learning.reward(learning_index, live_learning.mode, input,
                                 text, edge.last, state, true, reading)
                             score = score + learned - (state.learning_score or 0)
@@ -311,6 +364,7 @@ local function decode(input, resources, history, track_prefixes, env)
                         if model and model.joint then
                             key = text .. "\0" .. a .. ":" .. b .. ":" .. c .. ":" .. d
                         end
+                        if corrected then key = key .. "\0corrected" end
                         local previous = next_states[key]
                         if not previous or score >= previous.score then
                             local preedit = state.preedit == "" and edge.preedit or state.preedit .. " " .. edge.preedit
@@ -322,39 +376,49 @@ local function decode(input, resources, history, track_prefixes, env)
                                     reading = reading, reading_length = reading and #reading,
                                     previous = track_paths and state or nil, learning_score = learned,
                                     abbreviated = state.abbreviated or edge.abbreviated,
+                                    corrected = corrected,
                                 }
                             end
                         end
+                        ::continue::
                     end
                 end
             end
+            if beam then extend(beam, beam_width) end
+            if corrected_beam then extend(corrected_beam, correction_beam_width) end
         end
     end
-    if model and consumed == #input then
-        local ranked = {}
-        for i, state in ipairs(candidates) do
-            ranked[i] = {
-                text = state.text, preedit = state.preedit, path = state, previous = state.previous,
-                reward = state.reward, learning_score = state.learning_score,
-                score = state.score + model.step(state.a, state.b, state.c, state.d, state.count, reader.EOS),
-            }
-        end
-        table.sort(ranked, higher_score)
-        candidates = ranked
-    end
-    if model and model.joint then
-        local unique, seen = {}, {}
-        for _, candidate in ipairs(candidates) do
-            if not seen[candidate.text] then
-                seen[candidate.text] = true
-                unique[#unique + 1] = candidate
+    local function rank(group, complete)
+        if model and complete then
+            local ranked = {}
+            for i, state in ipairs(group) do
+                ranked[i] = {
+                    text = state.text, preedit = state.preedit, path = state, previous = state.previous,
+                    reward = state.reward, learning_score = state.learning_score,
+                    corrected = state.corrected,
+                    score = state.score + model.step(state.a, state.b, state.c, state.d, state.count, reader.EOS),
+                }
             end
+            table.sort(ranked, higher_score)
+            group = ranked
         end
-        candidates = unique
+        if model and model.joint then
+            local unique, seen = {}, {}
+            for _, candidate in ipairs(group) do
+                if not seen[candidate.text] then
+                    seen[candidate.text] = true
+                    unique[#unique + 1] = candidate
+                end
+            end
+            group = unique
+        end
+        return group
     end
+    candidates = rank(candidates, consumed == #input)
     local snapshot = {
         input = input, history = history, track_prefixes = track_prefixes, learning_index = learning_index,
-        beams = beams, candidates = candidates, consumed = consumed,
+        beams = beams, candidates = candidates, consumed = consumed, correct = correct,
+        corrected_beams = corrected_beams, corrections = rank(corrected_beams[#input] or {}, true),
     }
     return candidates, consumed, snapshot
 end
@@ -721,7 +785,8 @@ function M.func(input, segment, env)
     local whole_input = context and segment.start == 0 and context.input == input
     local history = segment.start == 0 and context and context:get_property(history_property)
     local track_prefixes = whole_input and resources.model and context:get_option(early_commit_option)
-    local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env)
+    local correct = whole_input and context:get_option(correction_option) or false
+    local candidates, consumed, snapshot = decode(input, resources, history, track_prefixes, env, correct)
     env.decode_cache = snapshot
     local exact_consumed = consumed
     if env.enable_completion and consumed < #input then
@@ -732,16 +797,39 @@ function M.func(input, segment, env)
             candidates, consumed = snapshot.tail_candidates, #input
         end
     end
+    local exact_candidates = candidates
+    if #snapshot.corrections > 0 then
+        local merged, exact_text = {}, {}
+        if consumed == #input then
+            for _, entry in ipairs(candidates) do
+                merged[#merged + 1] = entry
+                exact_text[entry.text] = true
+            end
+        end
+        local added = false
+        for _, entry in ipairs(snapshot.corrections) do
+            if not exact_text[entry.text] and key_correction.has_two_han(entry.text) then
+                merged[#merged + 1] = entry
+                exact_text[entry.text] = true
+                added = true
+            end
+        end
+        if added then
+            table.sort(merged, higher_score)
+            candidates, consumed = merged, #input
+        end
+    end
     if whole_input then
-        env.learning_menu = env.learning and exact_consumed == #input and #candidates > 1
-            and { input = input, candidates = candidates } or nil
-        if track_prefixes then
+        local corrected_first = candidates[1] and candidates[1].corrected
+        env.learning_menu = env.learning and not corrected_first and exact_consumed == #input and #exact_candidates > 1
+            and { input = input, candidates = exact_candidates } or nil
+        if track_prefixes and not corrected_first then
             if input ~= env.early_input then
                 local previous = env.early_input and input:sub(1, #env.early_input) == env.early_input
                     and env.early_evidence or {}
                 local prefix, evidence
                 if consumed == #input then
-                    prefix, evidence = early_prefix(input, candidates, exact_consumed, previous)
+                    prefix, evidence = early_prefix(input, exact_candidates, exact_consumed, previous)
                 end
                 env.early_input, env.early_evidence, env.early_result = input, evidence, prefix
             end
@@ -784,7 +872,8 @@ function M.func(input, segment, env)
     local seen = completions and {}
     for index = 1, count do
         local entry = candidates[index]
-        local candidate = Candidate("pinyin_sentence", segment.start, segment.start + consumed, entry.text, "")
+        local kind = entry.corrected and "pinyin_sentence_correction" or "pinyin_sentence"
+        local candidate = Candidate(kind, segment.start, segment.start + consumed, entry.text, entry.corrected and "🐞" or "")
         if env.candidate_limit then candidate.quality = 1000 end
         candidate.preedit = env.preedit_formatter and env.preedit_formatter:apply(entry.preedit, true) or entry.preedit
         if seen then seen[entry.text] = true end

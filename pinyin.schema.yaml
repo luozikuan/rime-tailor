@@ -15,6 +15,9 @@ switches:
   - name: pinyin_sentence_early_commit
     reset: 1
     states: [ 提前上屏关, 提前上屏开 ]
+  - name: pinyin_sentence_key_correction
+    states: [ 邻键纠错关, 邻键纠错开 ]
+    abbrev: [ 纠错关, 纠错开 ]
 
 engine:
   processors:

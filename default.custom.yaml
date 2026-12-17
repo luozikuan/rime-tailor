@@ -9,6 +9,7 @@ patch:
       - radical_spelling
       - single_char
       - extended_char
+      - pinyin_sentence_key_correction
     fold_options: true
     abbreviate_options: true
     option_list_separator: " / "
