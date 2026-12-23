@@ -4184,33 +4184,31 @@ local function processor(key_event, env)
     return 2
 end
 
-local show_syllable = require("pinyin_display")
+local comment_tables = {}
 
-local radical = require("radical")
-
-local function first_character_comment(env, text)
-    if env.pinyin_lookup == nil then
-        local ok, lookup = pcall(ReverseLookup, "pinyin")
-        env.pinyin_lookup = ok and lookup or false
-    end
-    if not env.spelling_cache then
-        radical.init_lookup(env, nil, "tiger_spelling")
-    end
-    local entry = radical.get_spelling_entry(env, text)
-    local parts = {entry and entry.radicals}
-    local seen = {}
-    local codes = env.pinyin_lookup and env.pinyin_lookup:lookup(text) or ""
-    for code in codes:gmatch("%S+") do
-        local spelling, digit = code:match("^([a-z]+)([0-5]?)$")
-        if spelling then
-            local tone = tonumber(digit)
-            local reading = show_syllable(spelling, tone and tone >= 1 and tone <= 4 and tone or nil)
-            if not seen[reading] then
-                parts[#parts + 1] = reading
-                seen[reading] = true
-            end
+local function comment_table(filename)
+    if not comment_tables[filename] then
+        local entries = {}
+        local content = read_data_file(filename)
+        if content then
+            each_content_line(normalize_text_content(content), function(line)
+                local character, value = line:match("^(%S+)\t%s*(%S.*)$")
+                if character and is_single_character(character) then
+                    entries[character] = value
+                end
+            end)
         end
+        comment_tables[filename] = entries
     end
+    return comment_tables[filename]
+end
+
+local function first_character_comment(text)
+    local parts = {}
+    local spelling = comment_table("tiger_spelling.txt")[text]
+    local readings = comment_table("tiger_sentence.comment.pinyin.txt")[text]
+    if spelling then parts[#parts + 1] = spelling end
+    if readings then parts[#parts + 1] = readings end
     return #parts > 0 and "〔" .. table.concat(parts, " ") .. "〕" or ""
 end
 
@@ -4269,9 +4267,10 @@ local function translator(input, seg, env)
                 local cand = Candidate(buffered ~= "" and "sentence_buffered" or "sentence",
                     seg.start, seg._end, text, (item.correction_count or 0) > 0 and "🐞" or "")
                 if has_reverse then
-                    cand.comment = cand.comment .. reverse_pinyin.comment(env, raw, item.path, #committed_raw)
+                    cand.comment = cand.comment .. reverse_pinyin.comment(
+                        comment_table("tiger_spelling.txt"), raw, item.path, #committed_raw)
                 elseif at_start and cand.comment == "" and utf_length(text) == 1 then
-                    cand.comment = first_character_comment(env, text)
+                    cand.comment = first_character_comment(text)
                 end
                 if buffered ~= "" then cand.quality = 1000 end
                 if has_reverse then preedit = reverse_pinyin.format_preedit(preedit) end
