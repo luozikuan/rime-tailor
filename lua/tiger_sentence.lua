@@ -56,6 +56,7 @@ local clear_model_dependent_caches -- forward declaration; assigned below
 
 -- Plain-text lexicon data.
 --   tiger_sentence.codes.txt             "text\tcode", line order = rank
+--   tiger_sentence.extended_char.codes.txt additional entries in full charset mode
 --   tiger_sentence.char_ranks.txt         one character per line, in rank order
 --   tiger_sentence.full_code_whitelist.txt whitelist characters
 -- Lookup order: user data directory, then shared data directory. Missing
@@ -180,9 +181,7 @@ local function read_data_file(name)
     return nil, nil
 end
 
-local function parse_codes_content(content)
-    local entries = {}
-    local seen = {}
+local function append_codes_content(content, entries, seen)
     each_content_line(normalize_text_content(content), function(line)
         local word, code = line:match("^(%S+)%s+(%S+)")
         if word and code then
@@ -196,7 +195,6 @@ local function parse_codes_content(content)
             end
         end
     end)
-    return entries
 end
 
 local function parse_ranks_content(content)
@@ -230,6 +228,7 @@ local active_allow_duplicate_single = true
 
 local lexicon_state = {
     built = false,
+    full_charset = false,
     high_freq_limit = nil,
     auto_select_min_code_length = 3,
     auto_selection_generation = 0,
@@ -264,7 +263,7 @@ local function build_lexicon_index(entries, character_ranks, high_freq_limit, wh
             texts = {}
             exact[code] = texts
         end
-        -- parse_codes_content already deduplicates (word, code), in source
+        -- append_codes_content already deduplicates (word, code), in source
         -- order. Don't scan the same candidate ranges a second time.
         texts[#texts + 1] = word
         if is_single_character(word) then
@@ -384,14 +383,24 @@ local isolation_cache = {}
 local isolation_cache_keys = {}
 local isolation_cache_next = 1
 
-local function rebuild_lexicon(limit)
+local function rebuild_lexicon(limit, full_charset)
     local errors = {}
     local entries = {}
+    local seen = {}
     local codes_content, codes_path = read_data_file("tiger_sentence.codes.txt")
     if codes_content then
-        entries = parse_codes_content(codes_content)
+        append_codes_content(codes_content, entries, seen)
     else
         errors[#errors + 1] = "missing tiger_sentence.codes.txt"
+    end
+    local extended_content
+    if full_charset then
+        extended_content = read_data_file("tiger_sentence.extended_char.codes.txt")
+        if extended_content then
+            append_codes_content(extended_content, entries, seen)
+        else
+            errors[#errors + 1] = "missing tiger_sentence.extended_char.codes.txt"
+        end
     end
 
     local character_ranks = nil
@@ -417,6 +426,7 @@ local function rebuild_lexicon(limit)
 
     local index = build_lexicon_index(entries, character_ranks, limit, whitelist)
     lexicon_state.built = true
+    lexicon_state.full_charset = full_charset
     lexicon_state.high_freq_limit = limit
     lexicon_state.codes = index.codes
     lexicon_state.lengths = index.lengths
@@ -436,8 +446,10 @@ local function rebuild_lexicon(limit)
     lexicon_state.whitelist_path = whitelist_path
     lexicon_state.whitelist_count = whitelist_count
     lexicon_state.errors = errors
-    lexicon_state.learning_rules = learning.hash((codes_content or "") .. "\0" ..
-        (ranks_content or "") .. "\0" .. (whitelist_content or ""))
+    local learning_rules = (codes_content or "") .. "\0" ..
+        (ranks_content or "") .. "\0" .. (whitelist_content or "")
+    if extended_content then learning_rules = learning_rules .. "\0" .. extended_content end
+    lexicon_state.learning_rules = learning.hash(learning_rules)
 
     clear_model_dependent_caches()
 end
@@ -494,7 +506,7 @@ local function ensure_lexicon(env)
     -- avoids rebuilding (and clearing decode caches) inside a frontend call.
     if not schema then
         if not lexicon_state.built then
-            rebuild_lexicon(default_high_freq_limit)
+            rebuild_lexicon(default_high_freq_limit, false)
         end
         return lexicon_state
     end
@@ -503,12 +515,16 @@ local function ensure_lexicon(env)
 
     -- Only an actual schema-bearing entry point resolves configuration.
     -- Missing/unreadable keys use this schema's default, not the previous
-    -- schema's value. Compare effective limits, not schema identities: two
-    -- schemas with the same limit can safely share the immutable index.
+    -- schema's value. Compare the effective lexicon settings.
     local limit = configured_high_freq_limit(env)
     if limit == nil then limit = default_high_freq_limit end
-    if not lexicon_state.built or limit ~= lexicon_state.high_freq_limit then
-        rebuild_lexicon(limit)
+    local context = env.engine.context
+    -- The switch is true for 常用 and false for 全集.
+    local full_charset = context ~= nil and type(context.get_option) == "function" and
+        context:get_option("extended_char") == false
+    if not lexicon_state.built or limit ~= lexicon_state.high_freq_limit or
+        full_charset ~= lexicon_state.full_charset then
+        rebuild_lexicon(limit, full_charset)
     end
     return lexicon_state
 end
@@ -516,6 +532,7 @@ end
 local function data_status()
     return {
         built = lexicon_state.built,
+        full_charset = lexicon_state.full_charset,
         high_freq_limit = lexicon_state.high_freq_limit,
         auto_select_min_code_length = lexicon_state.auto_select_min_code_length,
         codes_path = lexicon_state.codes_path,
@@ -741,6 +758,7 @@ local function fresh_transient_state()
         empty_code_pending = nil,
         continuation_after_auto_commit = false,
         model_generation = model_generation,
+        full_charset = lexicon_state.full_charset,
         auto_selection_generation = lexicon_state.auto_selection_generation
     }
 end
@@ -816,9 +834,12 @@ local function active_lock(state)
 end
 
 local function synchronize_model_state(state)
-    if state.model_generation == model_generation and
+    local charset_changed = state.full_charset ~= lexicon_state.full_charset
+    if not charset_changed and state.model_generation == model_generation and
         state.auto_selection_generation == lexicon_state.auto_selection_generation then return false end
     state.model_generation = model_generation
+    state.full_charset = lexicon_state.full_charset
+    if charset_changed then state.tab_pending = false end
     state.auto_selection_generation = lexicon_state.auto_selection_generation
     state.trackers = {}
     state.last_seen_raw = ""
@@ -4281,7 +4302,7 @@ M.apply_high_freq_limit = function(limit)
     if value < 0 then
         value = 0
     end
-    rebuild_lexicon(value)
+    rebuild_lexicon(value, lexicon_state.full_charset)
 end
 M.reset_decode_cache = reset_decode_cache
 M.results_equal = results_equal

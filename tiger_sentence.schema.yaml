@@ -26,6 +26,9 @@ switches:
     states: [ 。，, ．， ]
   - name: full_shape
     states: [ 半角, 全角 ]
+  - name: extended_char
+    reset: 1
+    states: [ 全集, 常用 ]
   - name: tiger_sentence_early_commit
     states: [ 提前上屏关, 提前上屏开 ]
   - name: tiger_sentence_early_commit_to_preedit
@@ -88,6 +91,7 @@ key_binder:
   bindings:
     - { when: has_menu, accept: minus, send: Page_Up }
     - { when: has_menu, accept: equal, send: Page_Down }
+    - { when: always, accept: "Control+Shift+J", toggle: extended_char }
 
 __include: common.yaml:/punctuator
 __patch:
