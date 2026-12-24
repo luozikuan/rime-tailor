@@ -286,6 +286,7 @@ local function build_lexicon_index(entries, character_ranks, high_freq_limit, wh
     end
 
     local primary = {}
+    local shortest_sentence_codes = {}
     for character, codes in pairs(codes_by_character) do
         local best_first, best_any
         for index = 1, #codes do
@@ -306,6 +307,7 @@ local function build_lexicon_index(entries, character_ranks, high_freq_limit, wh
         if chosen then
             primary[character] = chosen
         end
+        shortest_sentence_codes[character] = best_any
     end
 
     local optimal_input = {}
@@ -373,6 +375,7 @@ local function build_lexicon_index(entries, character_ranks, high_freq_limit, wh
 
     return {
         codes = filtered,
+        shortest_sentence_codes = shortest_sentence_codes,
         lengths = lengths,
         max_code_len = max_len,
         proper_code_prefixes = prefixes
@@ -429,6 +432,7 @@ local function rebuild_lexicon(limit, full_charset)
     lexicon_state.full_charset = full_charset
     lexicon_state.high_freq_limit = limit
     lexicon_state.codes = index.codes
+    lexicon_state.shortest_sentence_codes = index.shortest_sentence_codes
     lexicon_state.lengths = index.lengths
     lexicon_state.max_code_len = index.max_code_len
     lexicon_state.proper_code_prefixes = index.proper_code_prefixes
@@ -4268,7 +4272,8 @@ local function translator(input, seg, env)
                     seg.start, seg._end, text, (item.correction_count or 0) > 0 and "🐞" or "")
                 if has_reverse then
                     cand.comment = cand.comment .. reverse_pinyin.comment(
-                        comment_table("tiger_spelling.txt"), raw, item.path, #committed_raw)
+                        comment_table("tiger_spelling.txt"), lexicon_state.shortest_sentence_codes,
+                        raw, item.path, #committed_raw)
                 elseif at_start and cand.comment == "" and utf_length(text) == 1 then
                     cand.comment = first_character_comment(text)
                 end
