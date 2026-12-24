@@ -85,8 +85,6 @@ function M.edges(raw, start, read_data_file)
                 end
             end
             extend(typed)
-            -- Keep standard ju readings alongside the requested ju -> yu spelling.
-            if typed == "ju" then extend("yu") end
         end
     end
     visit(start, nil, nil, 1, "", {})
