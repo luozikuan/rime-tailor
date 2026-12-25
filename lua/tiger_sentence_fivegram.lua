@@ -194,7 +194,10 @@ function M.load(path, limits)
         local index_cache=cache_new(index_limit)
         local context_limit=(limits and limits.context_entries) or 16384
         local step_limit=(limits and limits.logp_entries) or 32768
+        local eos_limit=(limits and limits.eos_entries) or step_limit
         local contexts,steps=cache_new(context_limit),cache_new(step_limit)
+        local eos_contexts=cache_new(eos_limit)
+        local eos_scores=cache_new(eos_limit)
         local diagnostics=false
         local counters={step_hits=0,step_misses=0,context_hits=0,context_misses=0}
         local pages={values={}, keys={}, sizes={}, next=1, bytes=0, limit=page_limit, slots=math.max(8,index_limit*4)}
@@ -228,21 +231,14 @@ function M.load(path, limits)
             return cache_put(index_cache,key,data)
         end
 
-        local function compare_index(data, entry, history, start, context_len)
-            local p=entry*INDEX_ENTRY_SIZE+1
-            for i=0,context_len-1 do
-                local a=u16(data,p+i*2)
-                local b=history_id(history,start+i)
-                if a<b then return -1 elseif a>b then return 1 end
-            end
-            return 0
-        end
-
+        local byte=string.byte
         local function compare_block(data,p,history,start,context_len)
-            for i=0,context_len-1 do
-                local a=u16(data,p+i*2)
-                local b=history_id(history,start+i)
-                if a<b then return -1 elseif a>b then return 1 end
+            local h=start*2-1
+            for offset=0,(context_len-1)*2,2 do
+                local al,ah=byte(data,p+offset,p+offset+1)
+                local bl,bh=byte(history,h+offset,h+offset+1)
+                if ah~=bh then return ah-bh end
+                if al~=bl then return al-bl end
             end
             return 0
         end
@@ -255,7 +251,8 @@ function M.load(path, limits)
 
         local function successor(meta,data,target,order)
             local lo,hi=0,meta.count
-            while lo<hi do
+            -- When EOS has ID zero it can only be the first successor.
+            while target~=0 and lo<hi do
                 local mid=math.floor((lo+hi)/2)
                 local value=u16(data,meta.successors+mid*successor_bytes)
                 if value<target then lo=mid+1 else hi=mid end
@@ -264,6 +261,25 @@ function M.load(path, limits)
                 return decode_probability(read_q(data,meta.successors+lo*successor_bytes+2),header.quant[order]),meta.bow,true
             end
             return nil,meta.bow,false
+        end
+
+        local function history_page(order,history,start)
+            local bucket=history_id(history,start)%256
+            local meta=directories[order][bucket]
+            if meta.block_count==0 or meta.index_count==0 then return end
+            local index=get_index(order,bucket,meta)
+            local low,high=0,meta.index_count
+            while low<high do
+                local mid=math.floor((low+high)/2)
+                if compare_block(index,mid*INDEX_ENTRY_SIZE+1,history,start,order-1)<=0 then low=mid+1 else high=mid end
+            end
+            if low==0 then return end
+            local entry=low-1
+            local ip=entry*INDEX_ENTRY_SIZE+1
+            local offset=u64(index,ip+8)
+            local finish=meta.index_offset
+            if entry+1<meta.index_count then finish=u64(index,ip+INDEX_ENTRY_SIZE+8) end
+            return order..":"..bucket..":"..entry,offset,finish-offset
         end
 
         local function lookup(order,history,start,target)
@@ -278,26 +294,9 @@ function M.load(path, limits)
                 return successor(cached,get_page(cached.key,cached.offset,cached.length),target,order)
             end
             if diagnostics then counters.context_misses=counters.context_misses+1 end
-            local first=history_id(history,start)
-            local bucket=first%256
-            local meta=directories[order][bucket]
-            if not meta or meta.block_count==0 or meta.index_count==0 then
-                cache_put(contexts,context_key,false); return nil,0.0,false
-            end
-            local index=get_index(order,bucket,meta)
-            local low,high=0,meta.index_count
-            while low<high do
-                local mid=math.floor((low+high)/2)
-                if compare_index(index,mid,history,start,context_len)<=0 then low=mid+1 else high=mid end
-            end
-            if low==0 then cache_put(contexts,context_key,false); return nil,0.0,false end
-            local entry=low-1
-            local ip=entry*INDEX_ENTRY_SIZE+1
-            local offset=u64(index,ip+8)
-            local finish=meta.index_offset
-            if entry+1<meta.index_count then finish=u64(index,ip+INDEX_ENTRY_SIZE+8) end
-            local page_key=order..":"..bucket..":"..entry
-            local data=get_page(page_key,offset,finish-offset)
+            local page_key,offset,length=history_page(order,history,start)
+            if not page_key then cache_put(contexts,context_key,false); return nil,0.0,false end
+            local data=get_page(page_key,offset,length)
             local pos=1
             local bow_bytes=header.joint and order==2 and 2 or qbytes
             local read_bow=bow_bytes==2 and u16 or string.byte
@@ -308,7 +307,7 @@ function M.load(path, limits)
                 local count=u16(data,pos+context_len*2+bow_bytes)
                 local successors=pos+block_header
                 if compared==0 then
-                    local located={key=page_key,offset=offset,length=finish-offset,
+                    local located={key=page_key,offset=offset,length=length,
                         successors=successors,count=count,bow=decode_backoff(bowq,header.quant[order-1])}
                     cache_put(contexts,context_key,located)
                     return successor(located,data,target,order)
@@ -356,13 +355,132 @@ function M.load(path, limits)
             return score
         end
         local aliases={nue="nve",lue="lve"}
+        local function pack_history(lm1,lm2,lm3,lm4,count)
+            if count<=1 then return id_bytes(lm1) end
+            if count==2 then return id_bytes(lm2)..id_bytes(lm1) end
+            if count==3 then return id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1) end
+            return id_bytes(lm4)..id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1)
+        end
+
+        -- A cached outcome holds either an observed EOS probability or the
+        -- backoff to add before looking up the shorter history.
+        local no_context={bow=0.0}
+        local function eos_outcome(order,data,block,bow_bytes)
+            local context_end=block+(order-1)*2
+            local count=u16(data,context_end+bow_bytes)
+            local read_bow=bow_bytes==2 and u16 or string.byte
+            local bow=decode_backoff(read_bow(data,context_end),header.quant[order-1])
+            local probability=successor({
+                successors=context_end+bow_bytes+2,count=count,bow=bow
+            },data,header.eos,order)
+            if probability then return {probability=probability} end
+            return bow==0 and no_context or {bow=bow}
+        end
+
+        local function eos_lookups(queries,order)
+            local groups={}
+            local context_len=order-1
+            for history,query in pairs(queries) do
+                local outcome=eos_contexts.values[history]
+                if outcome then
+                    query.outcome=outcome
+                else
+                    local key,offset,length=history_page(order,history,1)
+                    if key then
+                        local group=groups[key]
+                        if not group then
+                            group={offset=offset,length=length,histories={}}
+                            groups[key]=group
+                        end
+                        group.histories[#group.histories+1]=history
+                    else
+                        query.outcome=cache_put(eos_contexts,history,no_context)
+                    end
+                end
+            end
+            local bow_bytes=header.joint and order==2 and 2 or qbytes
+            local count_offset=context_len*2+bow_bytes
+            local function less(a,b)
+                return compare_block(a,1,b,1,context_len)<0
+            end
+            for key,group in pairs(groups) do
+                table.sort(group.histories,less)
+                local data=get_page(key,group.offset,group.length)
+                local block=1
+                for _,history in ipairs(group.histories) do
+                    local outcome=no_context
+                    while block<=#data do
+                        local compared=compare_block(data,block,history,1,context_len)
+                        if compared==0 then outcome=eos_outcome(order,data,block,bow_bytes) end
+                        if compared>=0 then break end
+                        block=block+count_offset+2+u16(data,block+count_offset)*successor_bytes
+                    end
+                    queries[history].outcome=cache_put(eos_contexts,history,outcome)
+                end
+            end
+        end
+
+        function model.score_eos(states,other_states)
+            assert(file,"closed TCSKNM03")
+            local orders,scores={{},{},{},{}},{}
+            local function add_states(group)
+                for _,state in ipairs(group) do
+                    local history=pack_history(state.a,state.b,state.c,state.d,state.count)
+                    local score=eos_scores.values[history]
+                    if score then
+                        scores[state]=score
+                    else
+                        local queries=orders[#history/2]
+                        local query=queries[history]
+                        if not query then
+                            query={paths={}}
+                            queries[history]=query
+                        end
+                        local path=query.paths[1]
+                        if not path then
+                            path={history=history,total=0.0,states={}}
+                            query.paths[1]=path
+                        end
+                        path.states[#path.states+1]=state
+                    end
+                end
+            end
+            add_states(states)
+            if other_states then add_states(other_states) end
+            local unigram=unigram_p[header.eos+1] or unigram_p[header.unknown+1]
+            for length=4,1,-1 do
+                local queries=orders[length]
+                if next(queries) then eos_lookups(queries,length+1) end
+                for history,query in pairs(queries) do
+                    local outcome=query.outcome
+                    if outcome.probability or length==1 then
+                        for _,path in ipairs(query.paths) do
+                            local total=path.total
+                            if not outcome.probability then total=total+outcome.bow end
+                            local score=(total+(outcome.probability or unigram))*LN10
+                            cache_put(eos_scores,path.history,score)
+                            for _,state in ipairs(path.states) do scores[state]=score end
+                        end
+                    else
+                        local suffix=history:sub(3)
+                        local shorter=orders[length-1][suffix]
+                        if not shorter then
+                            shorter={paths={}}
+                            orders[length-1][suffix]=shorter
+                        end
+                        for _,path in ipairs(query.paths) do
+                            path.total=path.total+outcome.bow
+                            shorter.paths[#shorter.paths+1]=path
+                        end
+                    end
+                end
+            end
+            return scores
+        end
+
         function model.step(lm1,lm2,lm3,lm4,count,target,spelling)
             assert(file,"closed TCSKNM03")
-            local history
-            if count<=1 then history=id_bytes(lm1)
-            elseif count==2 then history=id_bytes(lm2)..id_bytes(lm1)
-            elseif count==3 then history=id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1)
-            else history=id_bytes(lm4)..id_bytes(lm3)..id_bytes(lm2)..id_bytes(lm1) end
+            local history=pack_history(lm1,lm2,lm3,lm4,count)
             local id=token_id(target)
             if header.joint and spelling then
                 id=token_ids[target.."/"..(aliases[spelling] or spelling)] or id
@@ -415,7 +533,10 @@ function M.load(path, limits)
             index_cache=cache_new(values.index_pages or index_limit)
             context_limit=values.context_entries or context_limit
             step_limit=values.logp_entries or step_limit
+            eos_limit=values.eos_entries or eos_limit
             contexts,steps=cache_new(context_limit),cache_new(step_limit)
+            eos_contexts=cache_new(eos_limit)
+            eos_scores=cache_new(eos_limit)
             pages={values={},keys={},sizes={},next=1,bytes=0,limit=page_limit,slots=math.max(8,(values.index_pages or index_limit)*4)}
         end
         function model.cache_status()
@@ -432,6 +553,8 @@ function M.load(path, limits)
         function model.trim_caches()
             index_cache=cache_new(index_cache.limit)
             contexts,steps=cache_new(context_limit),cache_new(step_limit)
+            eos_contexts=cache_new(eos_limit)
+            eos_scores=cache_new(eos_limit)
             pages={values={},keys={},sizes={},next=1,bytes=0,limit=page_limit,slots=pages.slots}
         end
         function model.close()

@@ -388,6 +388,8 @@ local function decode(input, resources, history, track_prefixes, env, correct)
             if corrected_beam then extend(corrected_beam, correction_beam_width) end
         end
     end
+    local corrections = corrected_beams[#input] or {}
+    local eos_scores = model and model.score_eos(consumed == #input and candidates or {}, corrections)
     local function rank(group, complete)
         if model and complete then
             local ranked = {}
@@ -396,7 +398,7 @@ local function decode(input, resources, history, track_prefixes, env, correct)
                     text = state.text, preedit = state.preedit, path = state, previous = state.previous,
                     reward = state.reward, learning_score = state.learning_score,
                     corrected = state.corrected,
-                    score = state.score + model.step(state.a, state.b, state.c, state.d, state.count, reader.EOS),
+                    score = state.score + eos_scores[state],
                 }
             end
             table.sort(ranked, higher_score)
@@ -418,7 +420,7 @@ local function decode(input, resources, history, track_prefixes, env, correct)
     local snapshot = {
         input = input, history = history, track_prefixes = track_prefixes, learning_index = learning_index,
         beams = beams, candidates = candidates, consumed = consumed, correct = correct,
-        corrected_beams = corrected_beams, corrections = rank(corrected_beams[#input] or {}, true),
+        corrected_beams = corrected_beams, corrections = rank(corrections, true),
     }
     return candidates, consumed, snapshot
 end
@@ -525,7 +527,7 @@ local function complete_tail(input, consumed, snapshot, resources, env)
         options[position] = syllable_options(input, position, resources)
     end
     local tail = {start = consumed, finish = #input, prefix = prefix, entries = entries}
-    local best = {}
+    local pending = {}
     local model = resources.model
     for position = first, consumed do
         local beam = snapshot.beams[position]
@@ -536,24 +538,26 @@ local function complete_tail(input, consumed, snapshot, resources, env)
                 local state = beam[index]
                 for _, edge in ipairs(edges) do
                     local score, _, reward, a, b, c, d, count = score_edge(state, edge, resources)
-                    if model then
-                        score = score + model.step(a, b, c, d, count, reader.EOS)
-                    end
                     local text = state.text .. edge.text
                     local preedit = state.preedit == "" and edge.preedit or state.preedit .. " " .. edge.preedit
-                    local previous = best[text]
-                    if not previous or score > previous.score or (score == previous.score and preedit < previous.preedit) then
-                        best[text] = {
-                            text = text, preedit = preedit, score = score, reward = reward,
-                            learning_score = state.learning_score,
-                            previous = snapshot.track_prefixes and state or nil,
-                        }
-                    end
+                    pending[#pending + 1] = {
+                        text = text, preedit = preedit, score = score, reward = reward,
+                        learning_score = state.learning_score,
+                        previous = snapshot.track_prefixes and state or nil,
+                        a = a, b = b, c = c, d = d, count = count,
+                    }
                 end
             end
         end
     end
 
+    local eos_scores = model and model.score_eos(pending)
+    local best = {}
+    for _, candidate in ipairs(pending) do
+        if eos_scores then candidate.score = candidate.score + eos_scores[candidate] end
+        local previous = best[candidate.text]
+        if not previous or higher_score(candidate, previous) then best[candidate.text] = candidate end
+    end
     local candidates = {}
     for _, candidate in pairs(best) do candidates[#candidates + 1] = candidate end
     table.sort(candidates, higher_score)
@@ -716,8 +720,8 @@ function M.init(env)
         if not lexicon then
             local paths = reader.candidate_paths(user_dir, shared_dir)
             local model, err = reader.try_load({
-                page_bytes = 4 * 1024 * 1024, index_pages = 32,
-                context_entries = 4096, logp_entries = 8192,
+                page_bytes = 12 * 1024 * 1024, index_pages = 256,
+                context_entries = 4096, logp_entries = 8192, eos_entries = 65536,
             }, paths)
             if not model then
                 -- script_translator supplies the dictionary candidates on its own.
