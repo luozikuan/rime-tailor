@@ -1,0 +1,9 @@
+schema:
+  schema_id: tiger_comment
+  name: 虎整句注释
+  version: "1.0"
+  description: |
+    虎整句用于反查字根拆分和拼音的辅助词典。
+
+translator:
+  dictionary: tiger_comment

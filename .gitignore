@@ -4,7 +4,6 @@ build/
 *.userdb
 *.txt
 !*sentence*.txt
-!tiger_spelling.txt
 *自学习*.txt
 *.tsv
 *.txt.db

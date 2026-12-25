@@ -121,7 +121,7 @@ function M.rewind(old_raw, max_shape_length, selector_length)
 end
 -- Walk the chosen path in display order. A marked dictionary edge can emit
 -- several characters, and different candidates can segment the same raw input differently.
-function M.comment(spellings, codes, raw, path, committed_length)
+function M.comment(spelling_for, codes, raw, path, committed_length)
     local parts = {}
     local function collect(edge)
         if not edge or not edge.previous or edge.raw_length <= committed_length then return end
@@ -129,7 +129,7 @@ function M.comment(spellings, codes, raw, path, committed_length)
         local start = edge.previous.raw_length + 1
         if raw:sub(start, start) == "`" then
             for _, char in ipairs(edge.edge_chars) do
-                local spelling = spellings[char]
+                local spelling = spelling_for(char)
                 local code = codes[char]
                 if spelling and code then
                     parts[#parts + 1] = "〔" .. spelling .. " " .. code .. "〕"

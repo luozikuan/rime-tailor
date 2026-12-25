@@ -54,13 +54,8 @@ end
 local reset_decode_cache -- forward declaration; assigned below
 local clear_model_dependent_caches -- forward declaration; assigned below
 
--- Plain-text lexicon data.
---   tiger_sentence.codes.txt             "text\tcode", line order = rank
---   tiger_sentence.extended_char.codes.txt additional entries in full charset mode
---   tiger_sentence.char_ranks.txt         one character per line, in rank order
---   tiger_sentence.full_code_whitelist.txt whitelist characters
--- Lookup order: user data directory, then shared data directory. Missing
--- ranks disable the isolation penalty and the common-character filter.
+-- The Rime dictionaries supply tiger codes in source order. The optional
+-- character ranks and full-code whitelist configure Lua candidate filtering.
 
 local function character_at(text, index)
     local byte = text:byte(index)
@@ -181,22 +176,6 @@ local function read_data_file(name)
     return nil, nil
 end
 
-local function append_codes_content(content, entries, seen)
-    each_content_line(normalize_text_content(content), function(line)
-        local word, code = line:match("^(%S+)%s+(%S+)")
-        if word and code then
-            code = code:lower()
-            if code:match("^[a-z]+$") then
-                local key = word .. "\0" .. code
-                if not seen[key] then
-                    seen[key] = true
-                    entries[#entries + 1] = { word = word, code = code }
-                end
-            end
-        end
-    end)
-end
-
 local function parse_ranks_content(content)
     local ranks = {}
     local count = 0
@@ -240,199 +219,35 @@ local lexicon_state = {
     ranks_count = 0,
     unknown_character_rank = 20001,
     isolation_enabled = false,
-    codes_path = nil,
-    codes_entries = 0,
-    codes_count = 0,
     ranks_path = nil,
     whitelist_path = nil,
-    whitelist_count = 0,
-    errors = {}
+    whitelist_count = 0
 }
-
--- Port of SentenceLexiconIndex.Build: exact code table with line-order ranks,
--- per-character primary code (rank-1 spelling preferred, then shortest),
--- then the high-frequency optimal-code filter with the full-code whitelist.
-local function build_lexicon_index(entries, character_ranks, high_freq_limit, whitelist)
-    local exact = {}
-    local codes_by_character = {}
-    for index = 1, #entries do
-        local word = entries[index].word
-        local code = entries[index].code
-        local texts = exact[code]
-        if not texts then
-            texts = {}
-            exact[code] = texts
-        end
-        -- append_codes_content already deduplicates (word, code), in source
-        -- order. Don't scan the same candidate ranges a second time.
-        texts[#texts + 1] = word
-        if is_single_character(word) then
-            local character_codes = codes_by_character[word]
-            if not character_codes then
-                character_codes = {}
-                codes_by_character[word] = character_codes
-            end
-            character_codes[#character_codes + 1] = code
-        end
-    end
-
-    local common = nil
-    if character_ranks and high_freq_limit > 0 then
-        common = {}
-        -- parse_ranks_content assigns dense, unique 1-based source ranks.
-        for character, rank in pairs(character_ranks) do
-            if rank <= high_freq_limit then common[character] = true end
-        end
-    end
-
-    local primary = {}
-    local shortest_sentence_codes = {}
-    for character, codes in pairs(codes_by_character) do
-        local best_first, best_any
-        for index = 1, #codes do
-            local code = codes[index]
-            if #code >= 2 then
-                if not best_any or #code < #best_any then
-                    best_any = code
-                end
-                local texts = exact[code]
-                if texts and texts[1] == character then
-                    if not best_first or #code < #best_first then
-                        best_first = code
-                    end
-                end
-            end
-        end
-        local chosen = best_first or best_any
-        if chosen then
-            primary[character] = chosen
-        end
-        shortest_sentence_codes[character] = best_any
-    end
-
-    local optimal_input = {}
-    for character, codes in pairs(codes_by_character) do
-        local chosen
-        for index = 1, #codes do
-            local code = codes[index]
-            if not chosen or #code < #chosen then
-                chosen = code
-            end
-        end
-        if chosen then
-            optimal_input[character] = chosen
-        end
-    end
-
-    local filtered = {}
-    local length_values = {}
-    local max_len = 1
-    local prefixes = {}
-    for code, texts in pairs(exact) do
-        local allowed = {}
-        for index = 1, #texts do
-            local text = texts[index]
-            local allow_non_primary =
-                #code == 1
-                or not is_single_character(text)
-                or not common
-                or not common[text]
-                or whitelist[text] == true
-            if allow_non_primary or primary[text] == code then
-                allowed[#allowed + 1] = {
-                    t = text,
-                    r = index,
-                    optimal_single = optimal_input[text] == code,
-                    -- Only the configured common, non-whitelisted characters
-                    -- must use their shortest spelling for the whole-input bonus.
-                    whole_single_reward_eligible = optimal_input[text] == code or
-                        not (common and common[text] and whitelist[text] ~= true),
-                    -- A sentence cannot use one-key character edges.  Keep a
-                    -- second marker for the strongest legal per-character
-                    -- spelling (rank-1 preferred, then shortest).  This is
-                    -- P(code|character) evidence, independent of the LM.
-                    primary_single = primary[text] == code
-                }
-            end
-        end
-        if #allowed > 0 then
-            filtered[code] = allowed
-            length_values[#code] = true
-            if #code > max_len then
-                max_len = #code
-            end
-            for length = 1, #code - 1 do
-                prefixes[code:sub(1, length)] = true
-            end
-        end
-    end
-
-    local lengths = {}
-    for value in pairs(length_values) do
-        lengths[#lengths + 1] = value
-    end
-    table.sort(lengths)
-
-    return {
-        codes = filtered,
-        shortest_sentence_codes = shortest_sentence_codes,
-        lengths = lengths,
-        max_code_len = max_len,
-        proper_code_prefixes = prefixes
-    }
-end
+lexicon_state.native = require("tiger_sentence_native_lexicon")
 
 local isolation_cache = {}
 local isolation_cache_keys = {}
 local isolation_cache_next = 1
 
-local function rebuild_lexicon(limit, full_charset)
-    local errors = {}
-    local entries = {}
-    local seen = {}
-    local codes_content, codes_path = read_data_file("tiger_sentence.codes.txt")
-    if codes_content then
-        append_codes_content(codes_content, entries, seen)
-    else
-        errors[#errors + 1] = "missing tiger_sentence.codes.txt"
-    end
-    local extended_content
-    if full_charset then
-        extended_content = read_data_file("tiger_sentence.extended_char.codes.txt")
-        if extended_content then
-            append_codes_content(extended_content, entries, seen)
-        else
-            errors[#errors + 1] = "missing tiger_sentence.extended_char.codes.txt"
-        end
-    end
-
-    local character_ranks = nil
-    local ranks_count = 0
+local function rebuild_lexicon(limit, full_charset, env)
     local ranks_content, ranks_path = read_data_file("tiger_sentence.char_ranks.txt")
-    if ranks_content then
-        character_ranks, ranks_count = parse_ranks_content(ranks_content)
-        if ranks_count == 0 then
-            character_ranks = nil
-        end
-    end
-
-    local whitelist = {}
+    local whitelist_content, whitelist_path = read_data_file("tiger_sentence.full_code_whitelist.txt")
+    local character_ranks, ranks_count = parse_ranks_content(ranks_content or "")
+    if ranks_count == 0 then character_ranks = nil end
+    local whitelist = parse_whitelist_content(whitelist_content or "")
     local whitelist_count = 0
-    local whitelist_content, whitelist_path =
-        read_data_file("tiger_sentence.full_code_whitelist.txt")
-    if whitelist_content then
-        whitelist = parse_whitelist_content(whitelist_content)
-        for _ in pairs(whitelist) do
-            whitelist_count = whitelist_count + 1
-        end
-    end
+    for _ in pairs(whitelist) do whitelist_count = whitelist_count + 1 end
 
-    local index = build_lexicon_index(entries, character_ranks, limit, whitelist)
+    local index = lexicon_state.native.index(env, full_charset, limit, character_ranks,
+        whitelist, is_single_character)
     lexicon_state.built = true
+    lexicon_state.native_available = index.available
+    lexicon_state.native_env = env
+    lexicon_state.materialize_codes = index.materialize_codes
     lexicon_state.full_charset = full_charset
     lexicon_state.high_freq_limit = limit
     lexicon_state.codes = index.codes
-    lexicon_state.shortest_sentence_codes = index.shortest_sentence_codes
+    lexicon_state.primary_codes = index.primary_codes
     lexicon_state.lengths = index.lengths
     lexicon_state.max_code_len = index.max_code_len
     lexicon_state.proper_code_prefixes = index.proper_code_prefixes
@@ -440,20 +255,10 @@ local function rebuild_lexicon(limit, full_charset)
     lexicon_state.ranks_count = ranks_count
     lexicon_state.unknown_character_rank = ranks_count > 0 and ranks_count + 1 or 20001
     lexicon_state.isolation_enabled = character_ranks ~= nil
-    lexicon_state.codes_path = codes_path
-    lexicon_state.codes_entries = #entries
-    lexicon_state.codes_count = 0
-    for _ in pairs(index.codes) do
-        lexicon_state.codes_count = lexicon_state.codes_count + 1
-    end
     lexicon_state.ranks_path = ranks_path
     lexicon_state.whitelist_path = whitelist_path
     lexicon_state.whitelist_count = whitelist_count
-    lexicon_state.errors = errors
-    local learning_rules = (codes_content or "") .. "\0" ..
-        (ranks_content or "") .. "\0" .. (whitelist_content or "")
-    if extended_content then learning_rules = learning_rules .. "\0" .. extended_content end
-    lexicon_state.learning_rules = learning.hash(learning_rules)
+    lexicon_state.learning_rules = index.learning_rules
 
     clear_model_dependent_caches()
 end
@@ -509,9 +314,6 @@ local function ensure_lexicon(env)
     -- never select a default schema or change its configured limit. This also
     -- avoids rebuilding (and clearing decode caches) inside a frontend call.
     if not schema then
-        if not lexicon_state.built then
-            rebuild_lexicon(default_high_freq_limit, false)
-        end
         return lexicon_state
     end
 
@@ -528,7 +330,7 @@ local function ensure_lexicon(env)
         context:get_option("extended_char") == false
     if not lexicon_state.built or limit ~= lexicon_state.high_freq_limit or
         full_charset ~= lexicon_state.full_charset then
-        rebuild_lexicon(limit, full_charset)
+        rebuild_lexicon(limit, full_charset, env)
     end
     return lexicon_state
 end
@@ -536,18 +338,15 @@ end
 local function data_status()
     return {
         built = lexicon_state.built,
+        backend = lexicon_state.native_available and "rime" or nil,
         full_charset = lexicon_state.full_charset,
         high_freq_limit = lexicon_state.high_freq_limit,
         auto_select_min_code_length = lexicon_state.auto_select_min_code_length,
-        codes_path = lexicon_state.codes_path,
-        codes_entries = lexicon_state.codes_entries,
-        codes_count = lexicon_state.codes_count,
         ranks_path = lexicon_state.ranks_path,
         ranks_count = lexicon_state.ranks_count,
         isolation_enabled = lexicon_state.isolation_enabled,
         whitelist_path = lexicon_state.whitelist_path,
-        whitelist_count = lexicon_state.whitelist_count,
-        errors = lexicon_state.errors
+        whitelist_count = lexicon_state.whitelist_count
     }
 end
 
@@ -4188,32 +3987,33 @@ local function processor(key_event, env)
     return 2
 end
 
-local comment_tables = {}
+local comment_lookup
 
-local function comment_table(filename)
-    if not comment_tables[filename] then
-        local entries = {}
-        local content = read_data_file(filename)
-        if content then
-            each_content_line(normalize_text_content(content), function(line)
-                local character, value = line:match("^(%S+)\t%s*(%S.*)$")
-                if character and is_single_character(character) then
-                    entries[character] = value
-                end
-            end)
-        end
-        comment_tables[filename] = entries
+local function character_comment(character)
+    if comment_lookup == nil then
+        local ok, lookup = pcall(ReverseLookup, "tiger_comment")
+        comment_lookup = ok and lookup or false
     end
-    return comment_tables[filename]
+    local comment = comment_lookup and comment_lookup:lookup(character)
+    if comment and comment ~= "" then
+        return comment:match("^([^/]*)/(.*)$")
+    end
+end
+
+local function spelling_comment(character)
+    local spelling = character_comment(character)
+    if spelling and spelling ~= "" then return spelling end
 end
 
 local function first_character_comment(text)
-    local parts = {}
-    local spelling = comment_table("tiger_spelling.txt")[text]
-    local readings = comment_table("tiger_sentence.comment.pinyin.txt")[text]
-    if spelling then parts[#parts + 1] = spelling end
-    if readings then parts[#parts + 1] = readings end
-    return #parts > 0 and "〔" .. table.concat(parts, " ") .. "〕" or ""
+    local spelling, readings = character_comment(text)
+    if not spelling then return "" end
+    -- librime splits ASCII spaces in dictionary codes into separate syllables.
+    readings = readings:gsub("_", " ")
+    if spelling == "" then
+        return readings ~= "" and "〔" .. readings .. "〕" or ""
+    end
+    return "〔" .. spelling .. (readings ~= "" and " " .. readings or "") .. "〕"
 end
 
 local function translator(input, seg, env)
@@ -4272,7 +4072,7 @@ local function translator(input, seg, env)
                     seg.start, seg._end, text, (item.correction_count or 0) > 0 and "🐞" or "")
                 if has_reverse then
                     cand.comment = cand.comment .. reverse_pinyin.comment(
-                        comment_table("tiger_spelling.txt"), lexicon_state.shortest_sentence_codes,
+                        spelling_comment, lexicon_state.primary_codes,
                         raw, item.path, #committed_raw)
                 elseif at_start and cand.comment == "" and utf_length(text) == 1 then
                     cand.comment = first_character_comment(text)
@@ -4301,12 +4101,12 @@ M.decode_full = decode_full
 M.ensure_lexicon = ensure_lexicon
 M.data_status = data_status
 M.apply_high_freq_limit = function(limit)
-    if limit == nil then return end
+    if limit == nil or not lexicon_state.native_env then return end
     local value = math.floor(tonumber(limit) or 0)
     if value < 0 then
         value = 0
     end
-    rebuild_lexicon(value, lexicon_state.full_charset)
+    rebuild_lexicon(value, lexicon_state.full_charset, lexicon_state.native_env)
 end
 M.reset_decode_cache = reset_decode_cache
 M.results_equal = results_equal
@@ -4361,7 +4161,7 @@ end
 M.lexicon_data_view = function()
     ensure_lexicon(nil)
     return {
-        codes = lexicon_state.codes,
+        codes = lexicon_state.materialize_codes and lexicon_state.materialize_codes() or {},
         lengths = lexicon_state.lengths
     }
 end
@@ -4488,6 +4288,23 @@ M.trim_memory = function()
 end
 M.processor = processor
 M.translator = translator
+function lexicon_state.release_native(env)
+    if lexicon_state.native_env == env then
+        lexicon_state.native_env = nil
+        lexicon_state.native_available = nil
+        lexicon_state.materialize_codes = nil
+        lexicon_state.built = false
+        lexicon_state.lengths = {}
+        lexicon_state.max_code_len = 1
+        lexicon_state.learning_rules = nil
+        lexicon_state.codes = {}
+        lexicon_state.proper_code_prefixes = {}
+        lexicon_state.primary_codes = {}
+        clear_model_dependent_caches()
+    end
+    lexicon_state.native.release(env)
+end
+M.translator_component = { func = translator, fini = lexicon_state.release_native }
 M.buffer_filter = function(input, env)
     local buffered = buffered_text(env.engine.context) ~= ""
     for candidate in input:iter() do
@@ -4517,6 +4334,7 @@ M.processor_component = {
             env.engine.context:clear()
             reset_sentence_state(env.engine.context, env)
         end
+        lexicon_state.release_native(env)
         env._tiger_learning = nil
     end
 }

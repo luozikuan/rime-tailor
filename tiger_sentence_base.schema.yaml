@@ -1,0 +1,8 @@
+schema:
+  schema_id: tiger_sentence_base
+  name: 虎整句基础码表
+  version: "1.0"
+
+translator:
+  dictionary: tiger_sentence_base
+  enable_user_dict: false

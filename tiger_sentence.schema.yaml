@@ -5,10 +5,13 @@ schema:
   version: "1.6.20261010.1"
   author:
     - TigerClaw
+  dependencies:
+    - tiger_comment
+    - tiger_sentence_base
+    - tiger_sentence_extended
   description: |
     从虎整句常用字词表生成的变长整句方案。
-    码表/字频/白名单为明文 txt（tiger_sentence.codes.txt 等），运行时加载，
-    不使用 Rime 词典文件或用户覆盖层；可直接替换以导入其它形码方案。
+    从部署生成的基础和扩展词典查形码。
     整个输入由一个词条完整匹配时，候选菜单保留全部名次供手选。
     自动选重最低码数默认为 3：分段路径中的非首选单字至少三码才按语言模型分数竞争，
     非首选多字词仍必须显式选重；分号/引号/数字写入编码选重。
@@ -51,7 +54,7 @@ engine:
     - fallback_segmentor
   translators:
     - punct_translator
-    - lua_translator@*tiger_sentence*translator
+    - lua_translator@*tiger_sentence*translator_component
   filters:
     - lua_filter@*tiger_sentence*buffer_filter
     - uniquifier #过滤重复
